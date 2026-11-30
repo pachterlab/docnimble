@@ -1,0 +1,11 @@
+.DS_Store
+apps/macos/.build/
+apps/macos/.swiftpm/
+apps/macos/Docnimble.app
+tests/node_modules/
+*.aux
+*.log
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.out

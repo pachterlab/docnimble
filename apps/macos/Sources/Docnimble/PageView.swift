@@ -1,0 +1,140 @@
+import AppKit
+import WebKit
+
+/// The page pane: the document typeset and edited like a word processor (Resources/web: page.html, latex.js,
+/// editor.js and KaTeX). Swift talks to it through `window.DN`; it answers through the "dn" message handler.
+final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
+    let web: WKWebView
+    var onDirty: (() -> Void)?
+    /// The page was edited: the files it shows, as LaTeX ({path: text}).
+    var onEdited: (([String: String]) -> Void)?
+    /// The page was clicked on a block drawn from the source between these offsets of a file.
+    var onReveal: ((String, Int, Int) -> Void)?
+    /// The headings ({index, level, num, text}) and the number of words.
+    var onOutline: (([[String: Any]], Int) -> Void)?
+    /// A picture dropped or pasted on the page: its name and bytes.
+    var onImage: ((String, Data) -> Void)?
+    var onChooseFigure: (() -> Void)?
+    private var ready = false
+    private var queued: [() -> Void] = []
+
+    override init(frame: NSRect) {
+        let config = WKWebViewConfiguration()
+        let controller = WKUserContentController()
+        config.userContentController = controller
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        web = WKWebView(frame: .zero, configuration: config)
+        super.init(frame: frame)
+        controller.add(WeakHandler(self), name: "dn")
+        web.navigationDelegate = self
+        web.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 13.3, *) { web.isInspectable = true }
+        web.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(web)
+        NSLayoutConstraint.activate([
+            web.leadingAnchor.constraint(equalTo: leadingAnchor), web.trailingAnchor.constraint(equalTo: trailingAnchor),
+            web.topAnchor.constraint(equalTo: topAnchor), web.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        if let dir = Bundle.main.resourceURL?.appendingPathComponent("web"), FileManager.default.fileExists(atPath: dir.path) {
+            // read access to the whole disk: a document's pictures can be anywhere
+            web.loadFileURL(dir.appendingPathComponent("page.html"), allowingReadAccessTo: URL(fileURLWithPath: "/"))
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func whenReady(_ f: @escaping () -> Void) { if ready { f() } else { queued.append(f) } }
+
+    /// Draw the project's document: its main file, with the files it brings in and its bibliographies.
+    /// `keep`: keep the scroll and the caret (drawn again after an edit in the source).
+    func load(_ project: Project, me: [String: String], keep: Bool = false) {
+        let folder = project.root
+        let base = folder.absoluteString.hasSuffix("/") ? folder.absoluteString : folder.absoluteString + "/"
+        let opts: [String: Any] = ["base": base, "keep": keep, "path": project.main, "files": project.texFiles,
+                                   "bibs": project.bibFiles, "me": me]
+        let tex = project.buffers[project.main]?.text ?? ""
+        whenReady { [weak self] in
+            guard let self else { return }
+            self.web.callAsyncJavaScript("DN.load(tex, opts)", arguments: ["tex": tex, "opts": opts], in: nil, in: .page) { r in
+                if case .failure(let e) = r { NSLog("load: \(e)") }
+            }
+        }
+    }
+
+    /// The page's edits not yet sent ({path: text}), now: before a save.
+    func flush(_ done: @escaping ([String: String]?) -> Void) {
+        guard ready else { done(nil); return }
+        web.evaluateJavaScript("DN.flush()") { r, _ in done(r as? [String: String]) }
+    }
+
+    /// The file the page now shows.
+    func serialize(_ done: @escaping (String?) -> Void) {
+        whenReady { [weak self] in
+            self?.web.evaluateJavaScript("DN.serialize()") { r, err in
+                if let err { NSLog("serialize: \(err)") }
+                done(r as? String)
+            }
+        }
+    }
+
+    /// Show the block at this offset of a file.
+    func reveal(_ offset: Int, file: String) { whenReady { [weak self] in self?.call("DN.reveal(\(offset), \(Self.js(file)))") } }
+    func focus() { window?.makeFirstResponder(web); call("DN.focus()") }
+
+    func call(_ js: String, _ done: ((Any?) -> Void)? = nil) {
+        web.evaluateJavaScript(js) { r, err in
+            if let err { NSLog("page: \(err)") }
+            done?(r)
+        }
+    }
+
+    /// A Swift string as a JavaScript string literal.
+    static func js(_ s: String) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: [s], options: [.fragmentsAllowed])
+        let arr = String(data: data, encoding: .utf8)!
+        return String(arr.dropFirst().dropLast())
+    }
+
+    // MARK: messages from the page
+
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        guard let body = m.body as? [String: Any], let type = body["type"] as? String else { return }
+        switch type {
+        case "ready":
+            ready = true
+            let q = queued; queued = []
+            q.forEach { $0() }
+        case "dirty": onDirty?()
+        case "edited": if let f = body["files"] as? [String: String] { onEdited?(f) }
+        case "reveal":
+            if let from = (body["from"] as? NSNumber)?.intValue, let to = (body["to"] as? NSNumber)?.intValue {
+                onReveal?(body["file"] as? String ?? "", from, to)
+            }
+        case "outline": onOutline?(body["items"] as? [[String: Any]] ?? [], (body["words"] as? NSNumber)?.intValue ?? 0)
+        case "image":
+            if let name = body["name"] as? String, let b64 = body["data"] as? String, let d = Data(base64Encoded: b64) { onImage?(name, d) }
+        case "chooseFigure": onChooseFigure?()
+        case "open":
+            if let s = body["url"] as? String, let u = URL(string: s), ["http", "https", "mailto"].contains(u.scheme ?? "") {
+                NSWorkspace.shared.open(u)
+            }
+        default: break
+        }
+    }
+
+    // only the page itself loads here; a link is opened by the page's ⌘-click
+    func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(a.navigationType == .other || a.navigationType == .reload ? .allow : .cancel)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ w: WKWebView) {
+        ready = false
+        w.reload()
+    }
+}
+
+/// The message handler, held weakly: WKUserContentController keeps its handlers.
+private final class WeakHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ t: WKScriptMessageHandler) { target = t }
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) { target?.userContentController(c, didReceive: m) }
+}

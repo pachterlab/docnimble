@@ -1,0 +1,126 @@
+# Builds Docnimble.app and publishes it as a GitHub Release.
+#
+#   Release:  ./set_version.sh X.Y.Z, commit, then  git tag vX.Y.Z && git push origin vX.Y.Z
+#   Dry run:  Actions -> release -> Run workflow (builds the app as a workflow artifact only)
+#
+# The assets keep the same names in every release, so these links always point at the newest ones:
+#   https://github.com/pachterlab/docnimble/releases/latest/download/Docnimble-macOS.dmg
+#   https://github.com/pachterlab/docnimble/releases/latest/download/Docnimble-macOS.zip
+#
+# Signing and notarization turn on when these repository secrets exist (the same Developer ID as Fignimble and
+# Manimble): APPLE_CERTIFICATE (base64 .p12 "Developer ID Application" cert), APPLE_CERTIFICATE_PASSWORD,
+# APPLE_SIGNING_IDENTITY ("Developer ID Application: Name (TEAMID)"), APPLE_ID, APPLE_PASSWORD (an app-specific
+# password), APPLE_TEAM_ID. A dry run without them builds an ad-hoc signed app; a tag refuses to publish a release
+# that isn't signed and notarized.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write   # to publish the GitHub Release
+    # `secrets` can't be read in a step's `if:`, so expose whether signing is configured here.
+    env:
+      HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+      HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v="$(cat VERSION)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag is $GITHUB_REF_NAME but VERSION says $v"; exit 1; }
+
+      - name: Check a tagged release will be signed and notarized
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          [ "$HAS_CERT" = true ] && [ "$HAS_NOTARY" = true ] \
+            || { echo "::error::a release needs the APPLE_CERTIFICATE and APPLE_ID secrets (see the top of release.yml)"; exit 1; }
+
+      - name: Test the LaTeX <-> page converter
+        run: cd tests && npm ci && npm test
+
+      - name: Import the Developer ID certificate
+        if: env.HAS_CERT == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -lut 21600 build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
+          security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          security list-keychains -d user -s build.keychain $(security list-keychains -d user | sed 's/"//g')
+          rm certificate.p12
+
+      - name: Build and sign
+        env:
+          DOCNIMBLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: apps/macos/build_app.sh
+
+      - name: Notarize
+        if: env.HAS_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          ditto -c -k --keepParent apps/macos/Docnimble.app notarize.zip
+          xcrun notarytool submit notarize.zip --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple apps/macos/Docnimble.app
+          rm notarize.zip
+
+      - name: Zip the app
+        run: |
+          mkdir -p out
+          ditto -c -k --keepParent apps/macos/Docnimble.app out/Docnimble-macOS.zip
+
+      - name: Make the disk image
+        env:
+          DOCNIMBLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: apps/macos/make_dmg.sh apps/macos/Docnimble.app out/Docnimble-macOS.dmg
+
+      - name: Notarize the disk image
+        if: env.HAS_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          xcrun notarytool submit out/Docnimble-macOS.dmg --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple out/Docnimble-macOS.dmg
+
+      - name: List every asset's SHA-256
+        run: |
+          cd out
+          shasum -a 256 Docnimble-macOS.dmg Docnimble-macOS.zip | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Docnimble-macOS
+          path: |
+            out/Docnimble-macOS.zip
+            out/Docnimble-macOS.dmg
+            out/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Docnimble ${GITHUB_REF_NAME#v}" \
+            --generate-notes out/Docnimble-macOS.dmg out/Docnimble-macOS.zip out/SHA256SUMS

@@ -1,0 +1,21 @@
+# Every push and pull request: the converter's tests, and the app builds.
+name: build
+on:
+  push:
+    branches: ["main", "devel"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the LaTeX <-> page converter
+        run: cd tests && npm ci && npm test
+      - name: Build the app
+        run: DOCNIMBLE_ARCHS=arm64 apps/macos/build_app.sh

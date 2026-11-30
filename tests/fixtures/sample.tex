@@ -1,0 +1,76 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\newcommand{\R}{\mathbb{R}}
+\DeclareMathOperator{\Var}{Var}
+
+\title{A Short Note on Sampling}
+\author{Ada Lovelace \and Charles Babbage}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We show how a \emph{simple} estimator behaves, and when it doesn't.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Let $X_1, \dots, X_n$ be independent draws from a distribution on $\R$ with
+mean $\mu$ and variance $\sigma^2$. % a comment that stays in the source
+The sample mean is \textbf{unbiased}, and its variance is given in
+equation~\eqref{eq:var}.
+
+\begin{equation}
+  \Var(\bar X) = \frac{\sigma^2}{n}.
+  \label{eq:var}
+\end{equation}
+
+Some ``quoted text'', an en--dash, an em---dash, 50\% of \$10 \& more.
+Text in \textit{italics}, \underline{underlined}, \texttt{monospace},
+H\textsubscript{2}O and x\textsuperscript{2}, {\small small} and {\Large large},
+\textcolor{red}{red} and \href{https://example.org}{a link}.\footnote{A footnote.}
+
+\subsection{What we assume}
+
+\begin{itemize}
+  \item The draws are independent.
+  \item Their variance is finite:
+  \begin{enumerate}
+    \item first nested point;
+    \item second nested point.
+  \end{enumerate}
+\end{itemize}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.5\textwidth]{plot}
+  \caption{The estimator's error as $n$ grows.}
+  \label{fig:error}
+\end{figure}
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lcr}
+    \hline
+    $n$ & mean & error \\
+    \hline
+    10 & 0.98 & 0.31 \\
+    100 & 1.01 & 0.10 \\
+    \hline
+  \end{tabular}
+  \caption{Results.}
+\end{table}
+
+\begin{align*}
+  a &= b + c \\
+  d &= e
+\end{align*}
+
+As Section~\ref{sec:intro} says, see Figure~\ref{fig:error} and \cite{knuth84}.
+
+\end{document}
