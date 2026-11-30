@@ -23,7 +23,8 @@ const LIST_ENVS = { itemize: 'UL', enumerate: 'OL', description: 'UL' };
 const MATH_ENVS = new Set(['equation', 'equation*', 'align', 'align*', 'gather', 'gather*', 'multline', 'multline*',
     'displaymath', 'eqnarray', 'eqnarray*', 'flalign', 'flalign*', 'alignat', 'alignat*', 'math', 'split']);
 const CONTAINER_ENVS = { quote: 'quote', quotation: 'quote', abstract: 'abstract', center: 'center',
-    flushleft: 'left', flushright: 'right', frame: 'frame', proof: 'proof' };
+    flushleft: 'left', flushright: 'right', frame: 'frame', proof: 'proof', frontmatter: 'frontmatter', keyword: 'keyword',
+    keywords: 'keyword', IEEEkeywords: 'keyword' };
 // theorem-like environments a document uses without declaring them (amsthm's \newtheorem declares the rest)
 const THEOREMS = { theorem: 'Theorem', lemma: 'Lemma', proposition: 'Proposition', corollary: 'Corollary',
     definition: 'Definition', remark: 'Remark', example: 'Example', conjecture: 'Conjecture', claim: 'Claim',
@@ -42,7 +43,9 @@ const BLOCK_COMMANDS = new Set(['maketitle', 'tableofcontents', 'listoffigures',
     'appendix', 'vspace', 'bigskip', 'medskip', 'smallskip', 'vfill', 'hrule', 'centering', 'addbibresource',
     'frontmatter', 'mainmatter', 'backmatter', 'newcommand', 'renewcommand', 'providecommand', 'setlength',
     'setcounter', 'addtocontents', 'addcontentsline', 'thispagestyle', 'pagestyle', 'onecolumn', 'twocolumn',
-    'nocite', 'def', 'let', 'graphicspath', 'subfile', 'titlepage', 'definechangesauthor', 'listofchanges']);
+    'nocite', 'def', 'let', 'graphicspath', 'subfile', 'titlepage', 'definechangesauthor', 'listofchanges',
+    // the front matter journal classes write in the body (revtex, acmart, elsarticle)
+    'title', 'author', 'affiliation', 'address', 'email', 'journal', 'keywords', 'date', 'thanks']);
 
 const STYLE_COMMANDS = { textbf: 'b', textit: 'i', emph: 'em', underline: 'u', sout: 's', texttt: 'code',
     textsuperscript: 'sup', textsubscript: 'sub', textsc: 'sc', textsf: 'sf', textsl: 'sl', textrm: 'rm',
@@ -893,6 +896,7 @@ function renderBlock(b, state) {
             return h;
         };
         if (b.role === 'abstract') head('Abstract').classList.add('dn-abstract-title');
+        if (b.role === 'keyword') head('Keywords').classList.add('dn-keyword-title');
         if (b.role === 'theorem') {
             const h = head(b.thm.title);
             h.classList.add('dn-thm-head');
@@ -1980,8 +1984,10 @@ function withPackages(pre, need, state) {
         if (!x.startsWith('author:')) continue;
         const id = x.slice(7);
         if (new RegExp('\\\\definechangesauthor\\s*(\\[[^\\]]*\\])?\\s*\\{' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\}').test(pre)) continue;
-        const name = me && me.id === id ? me.name : id;
-        const color = me && me.id === id && me.color ? ', color=' + me.color : '';
+        // the user, or someone whose edits came in from elsewhere (an agent, a co-author in Word)
+        const other = state && state.authorNames && state.authorNames[id];
+        const name = me && me.id === id ? me.name : other ? other.name : id;
+        const color = me && me.id === id && me.color ? ', color=' + me.color : other && other.color ? ', color=' + other.color : '';
         line['author:' + id] = '\\definechangesauthor[name={' + name + '}' + color + ']{' + id + '}';
     }
     for (const p of ['xcolor', 'ulem', 'hyperref', 'changes'].concat(Object.keys(line).filter(k => k.startsWith('author:')))) {

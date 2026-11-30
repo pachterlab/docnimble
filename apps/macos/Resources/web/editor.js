@@ -12,6 +12,7 @@ let dirty = false;
 let mode = 'edit';                       // or 'suggest': edits become tracked changes
 let savedRange = null;
 let syncTimer = null, renumberTimer = null, outlineTimer = null;
+let lastOpts = {};
 
 function post(type, data) {
     const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.dn;
@@ -50,6 +51,7 @@ window.DN = {
         opts = opts || {};
         const scroll = window.scrollY;
         const caret = opts.keep ? caretPosition() : null;
+        lastOpts = opts;
         state = L.render(L.parse(tex, opts), page, { katex: window.katex, base: opts.base || '', me: opts.me || null });
         dirty = false;
         clearTimeout(syncTimer);
@@ -228,6 +230,7 @@ function run(cmd, value) {
     case 'table': openTableMaker(); return;
     case 'figure': post('chooseFigure'); return;
     case 'comment': addComment(); return;
+    case 'ask': openAsk(); return;
     case 'indent': case 'outdent': if (inList()) { record(); document.execCommand(cmd); } break;
     case 'formatBlock': record(); document.execCommand('formatBlock', false, '<' + value + '>'); break;
     case 'removeFormat':
@@ -272,7 +275,7 @@ document.addEventListener('keydown', e => {
     if (k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     let cmd = null;
     if (e.altKey) { if (k === 'm' || e.code === 'KeyM') cmd = 'comment'; else if (e.code === 'KeyF') cmd = 'footnote'; }
-    else if (e.shiftKey) cmd = { x: 'strikeThrough', m: 'equation', 7: 'insertOrderedList', 8: 'insertUnorderedList' }[k] || null;
+    else if (e.shiftKey) cmd = { x: 'strikeThrough', m: 'equation', a: 'ask', 7: 'insertOrderedList', 8: 'insertUnorderedList' }[k] || null;
     else cmd = { b: 'bold', i: 'italic', u: 'underline', '.': 'superscript', ',': 'subscript', k: 'link', m: 'math' }[k] || null;
     if (!cmd) return;
     e.preventDefault();
@@ -1243,6 +1246,123 @@ function sendOutline() {
     post('outline', { items, words });
 }
 
+// --- the agent: a passage to work on, and its edits as suggestions ----------------------------------------------------
+
+const ask = document.getElementById('ask');
+const askInput = document.getElementById('ask-input');
+let askRange = null;
+
+function openAsk() {
+    const sel = window.getSelection();
+    if (!sel.rangeCount || !page.contains(sel.anchorNode)) return;
+    askRange = sel.getRangeAt(0).cloneRange();
+    // nothing selected: the paragraph the caret is in
+    if (askRange.collapsed) {
+        const b = currentBlock();
+        if (b) askRange.selectNodeContents(b);
+    }
+    ask.hidden = false;
+    place(ask, askRange.getBoundingClientRect());
+    askInput.value = '';
+    askInput.focus();
+}
+
+function sendAsk(prompt, noEdit) {
+    ask.hidden = true;
+    const r = askRange;
+    askRange = null;
+    if (!r || !prompt.trim()) { page.focus(); return; }
+    const blockOf = n => { const e = n.nodeType === 1 ? n : n.parentElement; return e && e.closest('[data-from]'); };
+    const a = blockOf(r.startContainer), b = blockOf(r.endContainer);
+    const file = a ? (a.dataset.file || state.doc.path) : state.doc.path;
+    const end = b && (b.dataset.file || state.doc.path) === file ? b : a;
+    post('ask', { prompt: prompt.trim(), noEdit: !!noEdit, text: r.toString().replace(/\s+/g, ' ').trim(), file,
+        from: a ? +a.dataset.from : -1, to: end ? +end.dataset.to : -1 });
+    page.focus();
+}
+
+askInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendAsk(askInput.value, false); }
+    else if (e.key === 'Escape') { e.preventDefault(); ask.hidden = true; page.focus(); }
+});
+for (const b of ask.querySelectorAll('[data-ask]')) b.addEventListener('click', () => sendAsk(b.dataset.ask, b.hasAttribute('data-noedit')));
+document.getElementById('ask-send').addEventListener('click', () => sendAsk(askInput.value, false));
+document.getElementById('ask-cancel').addEventListener('click', () => { ask.hidden = true; page.focus(); });
+
+// drawings of other versions, out of sight, to compare with the page
+const scratch = document.createElement('div');
+scratch.style.display = 'none';
+document.body.appendChild(scratch);
+
+function drawHidden(v) {
+    const el = document.createElement('div');
+    scratch.appendChild(el);
+    L.render(L.parse(v.tex, { path: v.path || state.doc.path, files: v.files || {}, bibs: v.bibs || lastOpts.bibs || {} }), el,
+        { katex: window.katex, base: lastOpts.base || '', me: null });
+    return el;
+}
+
+/** Their edits (from `base` to `theirs`), marked on the page as suggestions by `author`, then sent to the app. */
+function suggestEdits(b, t, author, opts) {
+    record();
+    state.authorNames = Object.assign(state.authorNames || {}, { [author.id]: { name: author.name, color: author.color } }, (opts && opts.authors) || {});
+    const r = window.DNMerge.suggest(page, b, t, author, opts);
+    // the preamble (packages, the title): theirs, when mine is still the one they started from
+    const bs = b._dnState, ts = t._dnState;
+    if (bs && ts && bs.doc.pre !== ts.doc.pre) {
+        if (state.doc.pre === bs.doc.pre) { state.doc.pre = ts.doc.pre; r.direct.push('the preamble'); }
+        else r.skipped.push('the preamble');
+    }
+    const mineIncludes = new Set(Array.from(page.querySelectorAll('.dn-include')).map(e => e.dataset.path));
+    const theirIncludes = Array.from(t.querySelectorAll('.dn-include')).map(e => e.dataset.path);
+    r.newIncludes = theirIncludes.filter(p => !mineIncludes.has(p));
+    scratch.innerHTML = '';
+    L.number(page);
+    layoutMargin();
+    markDirty();
+    r.files = sync();
+    return r;
+}
+
+Object.assign(window.DN, {
+    /** Edits made elsewhere (an agent in the terminal): base and theirs are {tex, path, files, bibs}, the project as it
+     *  was and as they left it. author: {id, name, color}. Returns {suggested, direct, skipped, files, newIncludes}. */
+    suggestFrom(base, theirs, author) {
+        const b = drawHidden(base), t = drawHidden(theirs);
+        return suggestEdits(b, t, author, { whole: true, labels: true });
+    },
+    /** A .docx (its XML parts) as LaTeX, for a new document: {body, author, authors}. */
+    wordToLatex(parts) { return window.DNDocx.read(parts, { DOMParser: window.DOMParser }); },
+    /** The page as the parts of a .docx (docx.js). */
+    exportWord(opts) { return window.DNDocx.write(page, Object.assign({ katex: window.katex }, opts || {})); },
+    /** A co-author's .docx (its XML parts), as suggestions: against `sent` (the parts of the .docx that went out),
+     *  else against the page as it is. Returns what suggestEdits does, and {author, id} of the .docx. */
+    importWord(theirs, sent) {
+        const cites = {};
+        for (const c of page.querySelectorAll('.dn-cite')) {
+            const keys = (c.dataset.keys || '').split(',').map(x => x.trim());
+            const nums = c.textContent.replace(/[[\]]/g, '').split(',').map(x => x.trim());
+            keys.forEach((k, i) => { if (/^\d+$/.test(nums[i] || '')) cites[nums[i]] = k; });
+        }
+        const headings = {};
+        for (const h of page.querySelectorAll('h1,h2,h3,h4,h5,h6')) if (h.dataset.cmd && !headings[h.tagName[1]]) headings[h.tagName[1]] = h.dataset.cmd;
+        const ctx = { cites, headings, DOMParser: window.DOMParser };
+        const pre = state.doc.pre;
+        const asTex = r => ({ tex: pre + '\n' + r.body + '\\end{document}\n', path: state.doc.path });
+        const th = window.DNDocx.read(theirs, ctx);
+        const t = drawHidden(asTex(th));
+        const b = sent ? drawHidden(asTex(window.DNDocx.read(sent, ctx))) : page.cloneNode(true);
+        const name = th.author || 'Word';
+        let id = window.DNDocx.initials(name);
+        if (state.me && state.me.id === id) id += '2';
+        const authors = {};
+        for (const [k, v] of Object.entries(th.authors)) authors[k] = { name: v };
+        const r = suggestEdits(b, t, { id, name }, { whole: false, authors });
+        r.author = name; r.id = th.id;
+        return r;
+    },
+});
+
 // --- popovers close on a click elsewhere -------------------------------------------------------------------------------
 
 document.addEventListener('mousedown', e => {
@@ -1250,6 +1370,7 @@ document.addEventListener('mousedown', e => {
     if (!le.hidden && !le.contains(e.target)) closeLinkEditor(null);
     if (!pk.hidden && !pk.contains(e.target)) closePicker();
     if (!tm.hidden && !tm.contains(e.target) && !e.target.closest('[data-cmd=table]')) tm.hidden = true;
+    if (!ask.hidden && !ask.contains(e.target) && !e.target.closest('[data-cmd=ask]')) { ask.hidden = true; askRange = null; }
     if (!handle.hidden && e.target !== handle && !(e.target.closest && e.target.closest('img.dn-graphic'))) hidePictureHandle();
 });
 

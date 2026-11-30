@@ -6,7 +6,20 @@ struct Template {
     let summary: String
     let files: [(String, String)]
 
-    static let all: [Template] = [article, articleBib, report, letter, beamer, nih, nsf]
+    static let all: [Template] = [article, articleBib, report, letter, beamer, nih, nsf] + Journal.all.map(\.template)
+
+    static let sampleBib = """
+    @article{knuth84,
+      author  = {Donald E. Knuth},
+      title   = {Literate Programming},
+      journal = {The Computer Journal},
+      volume  = {27},
+      number  = {2},
+      pages   = {97--111},
+      year    = {1984}
+    }
+
+    """
 
     static let article = Template(name: "Article", summary: "A paper: title, abstract, sections.", files: [("main.tex", """
     \\documentclass[11pt]{article}

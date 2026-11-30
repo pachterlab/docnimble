@@ -22,6 +22,14 @@ enum AgentInstructions {
     - Docnimble typesets with `latexmk` when the user asks (Typeset PDF). You can run
       `latexmk -pdf -interaction=nonstopmode <main>.tex` yourself to check that the document builds. Leave the
       build files where latexmk puts them.
+    - The user reviews your edits as suggestions. Docnimble shows what you changed in a .tex file as tracked changes
+      (the changes package's `\\added` and `\\deleted`) for the user to accept or reject, and saving writes them into
+      the file. Leave `\\added`, `\\deleted`, `\\replaced`, `\\highlight` and `\\comment` as they are: don't accept,
+      reject or remove them unless the user asks you to.
+    - A request sent from the page names the file, the lines and the passage ("In chapters/methods.tex, lines 12–14
+      (the passage …)"). Change only that passage, unless the user asks for more.
+    - `.docnimble/versions/` holds the versions the user named (copies of the document). Leave it alone; if the user
+      asks for a version of your edits, ask them to name one in Docnimble (File ▸ Name Current Version).
 
     ## Keep the document editable on the page
 

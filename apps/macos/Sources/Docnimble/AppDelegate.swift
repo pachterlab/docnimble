@@ -33,6 +33,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Open a document: in its window when it is open, else in an empty window (`from`, or any), else a new one.
     func open(_ url: URL, from: DocumentController?) {
+        if url.pathExtension.lowercased() == "docx" {
+            // a Word document: a new LaTeX document made from it
+            let c = [from].compactMap { $0 }.first(where: { $0.project == nil }) ?? controllers.first(where: { $0.project == nil }) ?? makeController()
+            c.showWindow()
+            c.convertWord(url)
+            return
+        }
         let main = Project.containing(url)
         let mainURL = main.root.appendingPathComponent(main.main).standardizedFileURL
         if let c = controllers.first(where: { $0.project?.mainURL.standardizedFileURL == mainURL }) {
@@ -76,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openDocument(_ sender: Any?) {
         let p = NSOpenPanel()
-        p.allowedContentTypes = [UTType(filenameExtension: "tex") ?? .plainText, .folder]
+        p.allowedContentTypes = [UTType(filenameExtension: "tex") ?? .plainText, UTType(filenameExtension: "docx") ?? .data, .folder]
         p.canChooseDirectories = true
         p.message = "Choose a .tex file (or a folder with one)."
         if p.runModal() == .OK, let u = p.url { open(u, from: nil) }
@@ -126,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Check for Updates…", #selector(checkForUpdates(_:))),
             .separator(),
             item("Your Name in Comments…", #selector(DocumentController.setAuthor(_:))),
+            item("Show Outside Edits as Suggestions", #selector(DocumentController.toggleOutsideSuggestions(_:))),
             .separator(),
             item("Hide Docnimble", #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -140,6 +148,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .separator(),
             item("Save", #selector(DocumentController.save(_:)), "s"),
             item("Revert to Saved", #selector(DocumentController.revert(_:))),
+            .separator(),
+            item("Name Current Version…", #selector(DocumentController.nameVersion(_:)), "s", [.command, .option]),
+            item("Version History…", #selector(DocumentController.showVersionHistory(_:)), "h", [.command, .option, .shift]),
+            .separator(),
+            item("Export as Word Document…", #selector(DocumentController.exportWord(_:))),
+            item("Import Word Edits…", #selector(DocumentController.importWord(_:))),
+            item("Export for arXiv…", #selector(DocumentController.exportArxiv(_:))),
+            item("Switch to a Journal Template…", #selector(DocumentController.switchTemplate(_:))),
             .separator(),
             item("Typeset PDF", #selector(DocumentController.typeset(_:)), "t"),   // ⌘B is bold on the page
             item("Show in Finder", #selector(DocumentController.showInFinder(_:)), "r", [.command, .shift]),
@@ -160,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Find…", #selector(NSTextView.performFindPanelAction(_:)), "f").tagged(Int(NSTextFinder.Action.showFindInterface.rawValue)),
             .separator(),
             item("Suggesting (Track Changes)", #selector(DocumentController.toggleSuggesting(_:)), "e", [.command, .shift]),
+            item("Ask the Agent About the Selection…", #selector(DocumentController.askAgent(_:)), "a", [.command, .shift]),
             .separator(),
             item("Spelling and Grammar", #selector(NSText.showGuessPanel(_:)), ":"),
             item("Check Document Now", #selector(NSText.checkSpelling(_:)), ";"),

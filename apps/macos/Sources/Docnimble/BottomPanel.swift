@@ -1,10 +1,11 @@
 import AppKit
 
-/// Under the panes: the terminal, and the problems of the last typesetting run.
+/// Under the panes: the terminal, the problems of the last typesetting run, and git.
 final class BottomPanel: NSView {
     let terminal = TerminalPanel()
     let problems = ProblemsView()
-    private let tabs = NSSegmentedControl(labels: ["Terminal", "Problems"], trackingMode: .selectOne, target: nil, action: nil)
+    let git = GitPanel()
+    private let tabs = NSSegmentedControl(labels: ["Terminal", "Problems", "Git"], trackingMode: .selectOne, target: nil, action: nil)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -18,23 +19,31 @@ final class BottomPanel: NSView {
         tabs.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([tabs.leadingAnchor.constraint(equalTo: terminal.header.leadingAnchor, constant: 8),
                                      tabs.centerYAnchor.constraint(equalTo: terminal.header.centerYAnchor)])
-        for v in [terminal, problems] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        for v in [terminal, problems, git] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
         NSLayoutConstraint.activate([
             terminal.leadingAnchor.constraint(equalTo: leadingAnchor), terminal.trailingAnchor.constraint(equalTo: trailingAnchor),
             terminal.topAnchor.constraint(equalTo: topAnchor), terminal.bottomAnchor.constraint(equalTo: bottomAnchor),
             problems.leadingAnchor.constraint(equalTo: leadingAnchor), problems.trailingAnchor.constraint(equalTo: trailingAnchor),
             problems.topAnchor.constraint(equalTo: terminal.header.bottomAnchor), problems.bottomAnchor.constraint(equalTo: bottomAnchor),
+            git.leadingAnchor.constraint(equalTo: leadingAnchor), git.trailingAnchor.constraint(equalTo: trailingAnchor),
+            git.topAnchor.constraint(equalTo: terminal.header.bottomAnchor), git.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         problems.isHidden = true
+        git.isHidden = true
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    @objc private func switched() { show(problems: tabs.selectedSegment == 1) }
+    @objc private func switched() { show(tab: tabs.selectedSegment) }
 
-    func show(problems p: Bool) {
-        tabs.selectedSegment = p ? 1 : 0
-        problems.isHidden = !p
-        terminal.setTerminalHidden(p)
+    func show(problems p: Bool) { show(tab: p ? 1 : 0) }
+
+    /// 0 the terminal, 1 the problems, 2 git.
+    func show(tab: Int) {
+        tabs.selectedSegment = tab
+        problems.isHidden = tab != 1
+        git.isHidden = tab != 2
+        terminal.setTerminalHidden(tab != 0)
+        if tab == 2 { git.refresh() }
     }
 
     func setProblems(_ list: [Problem]) {

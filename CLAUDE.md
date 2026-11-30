@@ -17,9 +17,21 @@
   figure's source only when they change (`floatOf`, `data-seg-from/to`, `data-canon`).
 - The page keeps its own undo (snapshots of the page), because edits made in script (maths, tables, suggestions)
   are invisible to WebKit's.
+- Versions (`Versions.swift`): copies of the project's buffers in `.docnimble/versions/<id>/` (`version.json`,
+  `files/`). The redline (`redline.js`) compares two versions drawn by `latex.js`: blocks are lined up by their page
+  form, paired blocks are compared word by word (an atom, such as maths or a citation, counts as one word), and
+  only the newer version's page is marked. Add a test in `tests/redline.test.js` for new cases.
+- Edits from elsewhere become suggestions through one three-way merge (`merge.js`: base, theirs, the page). Base and
+  theirs are drawn out of sight; their changed blocks are found on the page and marked there (`\added`/`\deleted` by
+  their author), so edits made on the page since stay. The agent's edits (files changed on disk) and a co-author's
+  Word copy (read back by `docx.js` and compared with the export kept in `.docnimble/exports/`) both use it.
+- Word files are written and read by `docx.js` itself, not pandoc. Equations go to Word as OMML (from KaTeX's
+  MathML); the export's custom XML part keeps each equation's LaTeX by its OMML signature, so untouched equations
+  come back as written. Swift only zips, unzips and draws pictures (`Word.swift`).
 - Offsets the two panes exchange are UTF-16 code units into the file: JavaScript string indices and NSString
   locations, the same unit.
-- Tests: `cd tests && npm test` (jsdom), `tests/run_webkit.sh` and `tests/run_webkit.sh features` (the built app,
-  real WebKit editing). `DOCNIMBLE_TEST_TYPESET=1` with the test hook typesets too and reports the problems found. Build with
+- Tests: `cd tests && npm test` (jsdom), `tests/run_webkit.sh`, `tests/run_webkit.sh features` and
+  `tests/run_webkit.sh versions|agent|word|arxiv|ask|templates` (the built app, real WebKit; the hooks are the
+  `DOCNIMBLE_TEST_*` variables in `DocumentController.runTestIfAsked`). `DOCNIMBLE_TEST_TYPESET=1` with the test hook typesets too and reports the problems found. Build with
   `apps/macos/build_app.sh` (`DOCNIMBLE_ARCHS=arm64` for a quick one-architecture build).
 - Match the house style of Fignimble and Manimble: comments say what and why, in plain sentences.

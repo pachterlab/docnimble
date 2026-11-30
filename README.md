@@ -36,6 +36,32 @@ Code, Codex, Gemini CLI) that edits the same `.tex` file. Docnimble is a sibling
   Gemini CLI). While a document is open, Docnimble writes instructions for the agent (`CLAUDE.md`, `AGENTS.md`,
   `GEMINI.md`, only where the folder has none) and removes them on close. When the agent changes a file, both panes
   show it.
+- **Versions (⌥⌘S, ⌥⇧⌘H):** name the current version, as in Google Docs, and go back to any named version later
+  (the text as it is then is kept as a version first). In Version History, choose one version to read it, or two
+  (⌘-click) to see a redline of what changed: added text in red and underlined, removed text in red and struck
+  through, with buttons to step through the changes. **Redline PDF** typesets the same comparison with `latexdiff`.
+  Versions are kept in the document's folder, in `.docnimble/versions/`.
+- **The agent's edits as suggestions.** Select a passage and press **✦ Ask** (⇧⌘A): pick Tighten, Fix grammar,
+  Clarify, Check the maths or Explain, or type a request. It goes to the agent in the terminal with the file, the
+  lines and the passage. When the agent (or anything else outside Docnimble) changes a file, its edits appear on the
+  page as suggestions by the agent, to accept or reject like a co-author's; your unsaved edits stay as they are.
+  Turn this off under Docnimble ▸ Show Outside Edits as Suggestions.
+- **Word round trip.** File ▸ Export as Word Document makes a .docx for co-authors: headings with their numbers,
+  formatting, lists, tables, figures and captions, footnotes, the references, equations as Word equations, and your
+  suggestions and comments as Word's tracked changes and comments. When their copy comes back, File ▸ Import Word
+  Edits compares it with the copy that was sent and puts everything they changed on the page as suggestions under
+  their name, with their comments. Only what they changed is touched: citations, references, equations and the
+  LaTeX around their edits stay as written. Opening a .docx (File ▸ Open) makes a new LaTeX document from it. No
+  pandoc or Word is needed.
+- **git:** the Git tab under the panes shows the branch and the files changed, and commits, pulls and pushes
+  (GitHub, or Overleaf's git address). It can create a repository too. Commits appear in Version History, to read,
+  compare and restore like named versions.
+- **Export for arXiv** makes `<main>-arxiv.zip`: one .tex file with the `\input` files merged in and comments
+  removed, suggestions typeset as accepted, the .bbl, and only the pictures and style files it uses. It is checked
+  for what arXiv rejects (missing pictures, file names, .eps mixed with .pdf, size) and typeset on its own first.
+- **Journal templates:** PNAS, Nature, Cell Press, bioRxiv, Elsevier (elsarticle), IEEE (IEEEtran), APS (revtex),
+  ACM (acmart) and mathematics papers (amsart). File ▸ Switch to a Journal Template puts an existing document into
+  one, as a new main file beside it.
 - **New Document** starts from a template: article, article with bibliography, report or thesis (chapters in
   their own files), letter, Beamer presentation, NIH Specific Aims, NSF Project Description.
 
@@ -54,6 +80,12 @@ You need Xcode or the Command Line Tools (Swift 5.9 or later). Typesetting needs
 cd tests && npm install && npm test   # the LaTeX <-> page converter, with jsdom
 tests/run_webkit.sh                   # real edits in the app's page, saved; prints the diff of the .tex
 tests/run_webkit.sh features          # \input files, citations, suggesting, comments, tables, undo, find, ...
+tests/run_webkit.sh versions          # two named versions, their redline, and the first restored
+tests/run_webkit.sh agent             # an agent's edits of a chapter come back as suggestions
+tests/run_webkit.sh word              # to Word and back: a co-author's edits as suggestions
+tests/run_webkit.sh arxiv             # the arXiv upload, typeset on its own
+tests/run_webkit.sh ask               # what ✦ Ask sends to the agent
+tests/run_webkit.sh templates         # every template, and a document switched into each journal's, typeset
 ```
 
 ## Layout
@@ -62,9 +94,12 @@ tests/run_webkit.sh features          # \input files, citations, suggesting, com
 |---|---|
 | `apps/macos/Sources/Docnimble/` | the app (Swift/AppKit): window, project, sidebar, source editor, page view, PDF and SyncTeX, terminal and problems, templates |
 | `apps/macos/Resources/web/latex.js` | LaTeX → blocks → editable page, and the page → LaTeX |
+| `apps/macos/Resources/web/redline.js`, `redline.html` | the redline of two versions, and the version history's page |
+| `apps/macos/Resources/web/merge.js` | someone else's edits (an agent's, a co-author's) as suggestions on the page |
+| `apps/macos/Resources/web/docx.js` | Word documents: the page to .docx, and .docx back to LaTeX (equations both ways) |
 | `apps/macos/Resources/web/editor.js` | the page's editing: toolbar, popovers, suggesting, comments, tables, find, undo; the bridge to Swift |
 | `apps/macos/Resources/web/katex/` | KaTeX 0.16.11 (MIT) |
-| `tests/` | converter tests (Node), the WebKit edit test, sample documents |
+| `tests/` | converter, redline, merge and Word tests (Node), the WebKit tests, sample documents |
 
 ## Releasing
 

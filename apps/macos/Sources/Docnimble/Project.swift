@@ -21,7 +21,7 @@ final class Project {
 
     static let textTypes: Set<String> = ["tex", "bib", "sty", "cls", "bst", "txt", "md", "bbx", "cbx", "def", "ltx", "dtx"]
     static let skipped: Set<String> = ["aux", "log", "fls", "fdb_latexmk", "synctex.gz", "out", "toc", "lof", "lot", "bbl", "blg",
-                                       "nav", "snm", "vrb", "bcf", "run.xml", "xdv", "dvi", "idx", "ind", "ilg", "glo", "gls", "glg"]
+                                       "nav", "snm", "vrb", "bcf", "run.xml", "xdv", "dvi", "idx", "ind", "ilg", "glo", "gls", "glg", "loc", "soc"]
 
     init(root: URL, main: String) {
         self.root = root.standardizedFileURL
@@ -122,12 +122,21 @@ final class Project {
     var texFiles: [String: String] { buffers.filter { $0.key.hasSuffix(".tex") && $0.key != main }.mapValues(\.text) }
     var bibFiles: [String: String] { buffers.filter { $0.key.hasSuffix(".bib") }.mapValues(\.text) }
 
+    /// Put text in a file's buffer (a new file's too: it is written on the next save).
+    func set(_ path: String, text: String) {
+        if let b = buffers[path] { b.text = text; return }
+        let b = Buffer("", date: nil)
+        b.text = text
+        buffers[path] = b
+    }
+
     /// Write the edited files. Returns the paths that couldn't be written, with why.
     func save() -> [(String, String)] {
         var failed: [(String, String)] = []
         for p in dirty {
             guard let b = buffers[p] else { continue }
             do {
+                try FileManager.default.createDirectory(at: url(p).deletingLastPathComponent(), withIntermediateDirectories: true)
                 try b.text.write(to: url(p), atomically: true, encoding: .utf8)
                 b.disk = b.text
                 b.date = Self.modified(url(p))

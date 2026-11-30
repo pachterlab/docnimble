@@ -8,6 +8,9 @@
 <link rel="stylesheet" href="page.css">
 <script src="katex/katex.min.js"></script>
 <script src="latex.js"></script>
+<script src="redline.js"></script>
+<script src="merge.js"></script>
+<script src="docx.js"></script>
 </head>
 <body>
 <div id="toolbar" role="toolbar" aria-label="Formatting">
@@ -88,6 +91,8 @@
     <option value="accept">Accept all</option>
     <option value="reject">Reject all</option>
   </select>
+  <span class="sep"></span>
+  <button data-cmd="ask" class="ask" title="Ask the agent in the terminal about the selection (⌘⇧A); its edits come back as suggestions">✦ Ask</button>
   <button data-cmd="removeFormat" title="Clear formatting">
     <svg viewBox="0 0 16 16"><path d="M4 3h9M8.5 3 6 13M3 13l10-10" /></svg></button>
 </div>
@@ -127,6 +132,18 @@
   <label>Columns <input id="tm-cols" type="number" min="1" max="20" value="3"></label>
   <label class="tm-check"><input id="tm-caption" type="checkbox" checked> With a caption (a table float)</label>
   <div class="se-buttons"><span></span><button id="tm-cancel">Cancel</button><button id="tm-make" class="primary">Insert</button></div>
+</div>
+<div id="ask" class="pop" hidden>
+  <div class="se-head"><span>Ask the agent</span><span class="se-hint">↩ to send · Esc to cancel</span></div>
+  <textarea id="ask-input" rows="2" placeholder="What should it do with this passage?" spellcheck="true"></textarea>
+  <div id="ask-chips">
+    <button data-ask="Tighten this passage without changing its meaning.">Tighten</button>
+    <button data-ask="Fix grammar, spelling and punctuation in this passage, and change nothing else.">Fix grammar</button>
+    <button data-ask="Rewrite this passage so it is clearer.">Clarify</button>
+    <button data-ask="Check the mathematics and the reasoning in this passage, and fix any errors you find.">Check the maths</button>
+    <button data-ask="Explain this passage to me. Don't edit the file." data-noedit>Explain</button>
+  </div>
+  <div class="se-buttons"><span></span><button id="ask-cancel">Cancel</button><button id="ask-send" class="primary">Send</button></div>
 </div>
 <div id="picture-handle" hidden title="Drag to resize"></div>
 <script src="editor.js"></script>

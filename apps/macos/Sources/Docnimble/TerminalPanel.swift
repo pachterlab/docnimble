@@ -78,6 +78,37 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
 
     @objc private func restart() { started = false; start(in: directory, file: file); focus() }
 
+    /// The agent's name, for its edits shown as suggestions ("Claude").
+    var agentName: String {
+        let c = agent.split(separator: " ").first.map(String.init) ?? agent
+        return ["claude": "Claude", "codex": "Codex", "gemini": "Gemini", "aider": "Aider"][c] ?? (c.prefix(1).uppercased() + c.dropFirst())
+    }
+
+    /// Give the agent a request: typed into it when it is running, else it is started with the request.
+    func ask(_ prompt: String) {
+        let line = prompt.replacingOccurrences(of: "\n", with: " ")
+        if foregroundCommand != nil {
+            term.send(txt: line)
+            // a moment for the agent's input to take the text, then Return
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.term.send(txt: "\r") }
+            return
+        }
+        let cmd = agent, name = cmd.split(separator: " ").first.map(String.init) ?? cmd
+        let quoted = "'" + line.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let go = { [weak self] in
+            guard let self else { return }
+            if let i = self.installed, !i.contains(name) { self.offerInstall(name); return }
+            // Claude Code and Codex take a first request as their argument; Gemini CLI with -i
+            if ["claude", "codex"].contains(name) { self.term.send(txt: cmd + " " + quoted + "\r") }
+            else if name == "gemini" { self.term.send(txt: cmd + " -i " + quoted + "\r") }
+            else {
+                self.term.send(txt: cmd + "\r")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.term.send(txt: line + "\r") }
+            }
+        }
+        if installed == nil { checkInstalled(then: go) } else { go() }
+    }
+
     // MARK: the agent
 
     private var agent: String {

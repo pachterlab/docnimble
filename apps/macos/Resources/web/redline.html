@@ -1,0 +1,92 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Version</title>
+<link rel="stylesheet" href="katex/katex.min.css">
+<link rel="stylesheet" href="page.css">
+<style>
+  :root { --red: #c62828; }
+  @media (prefers-color-scheme: dark) { :root { --red: #ff6b6b; } }
+  #paper { padding-top: 20px; }
+  #page { cursor: default; }
+  #page ins.rl-ins, #page .rl-ins-block { color: var(--red); text-decoration: underline; text-decoration-color: var(--red);
+    text-underline-offset: 2px; background: rgba(198, 40, 40, 0.06); }
+  #page del.rl-del, #page .rl-del-block { color: var(--red); text-decoration: line-through; text-decoration-color: var(--red); opacity: 0.85; }
+  #page .rl-ins-block, #page .rl-del-block { border-left: 3px solid var(--red); padding-left: 8px; margin-left: -11px; }
+  #page li.rl-ins-block, #page li.rl-del-block { margin-left: 0; padding-left: 4px; }
+  #page .rl-del-block .katex, #page del.rl-del .katex { text-decoration: line-through; }
+  #page .rl-ins-block *, #page ins.rl-ins * { color: inherit; }
+  #page .rl-del-block *, #page del.rl-del * { color: inherit; }
+  #page .rl-focus { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+  #empty { text-align: center; color: var(--muted); margin: 80px 20px; font-size: 14px; }
+  #older { display: none; }
+</style>
+<script src="katex/katex.min.js"></script>
+<script src="latex.js"></script>
+<script src="redline.js"></script>
+</head>
+<body>
+<div id="empty" hidden></div>
+<div id="paper"><div id="page"></div></div>
+<div id="older"></div>
+<script>
+(function () {
+'use strict';
+const L = window.DNLatex, R = window.DNRedline;
+const page = document.getElementById('page'), older = document.getElementById('older');
+const empty = document.getElementById('empty'), paper = document.getElementById('paper');
+let changes = [], at = -1;
+
+function draw(v, el, base) {
+    L.render(L.parse(v.tex, { path: v.path, files: v.files, bibs: v.bibs }), el, { katex: window.katex, base, me: null });
+    // to read, not to edit
+    for (const e of el.querySelectorAll('[contenteditable]')) e.setAttribute('contenteditable', 'false');
+}
+
+function shown() { empty.hidden = true; paper.hidden = false; }
+
+window.RL = {
+    /** One version, as it reads. v: {tex, path, files, bibs}. */
+    show(v, base) {
+        shown();
+        changes = []; at = -1;
+        draw(v, page, base);
+        window.scrollTo(0, 0);
+        return true;
+    },
+    /** What changed from a to b (b drawn, marked). Returns {changes, added, deleted}. */
+    compare(a, b, base) {
+        shown();
+        draw(a, older, base);
+        draw(b, page, base);
+        const r = R.compare(older, page);
+        older.innerHTML = '';
+        changes = r.changes; at = -1;
+        window.scrollTo(0, 0);
+        return { changes: changes.length, added: r.added, deleted: r.deleted };
+    },
+    /** Scroll to the next (dir 1) or previous (-1) change. Returns its number (1-based) or 0. */
+    go(dir) {
+        if (!changes.length) return 0;
+        if (at >= 0) changes[at].classList.remove('rl-focus');
+        at = at < 0 ? (dir > 0 ? 0 : changes.length - 1) : (at + dir + changes.length) % changes.length;
+        const el = changes[at];
+        el.classList.add('rl-focus');
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        return at + 1;
+    },
+    message(text) {
+        empty.textContent = text;
+        empty.hidden = false; paper.hidden = true;
+        page.innerHTML = '';
+        changes = []; at = -1;
+    },
+};
+const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.rl;
+if (h) h.postMessage({ type: 'ready' });
+})();
+</script>
+</body>
+</html>

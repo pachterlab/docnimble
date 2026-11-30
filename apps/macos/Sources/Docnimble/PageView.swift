@@ -15,6 +15,8 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
     /// A picture dropped or pasted on the page: its name and bytes.
     var onImage: ((String, Data) -> Void)?
     var onChooseFigure: (() -> Void)?
+    /// Ask the agent: the request, whether it may edit, the passage's text, its file and its offsets there.
+    var onAsk: ((String, Bool, String, String, Int, Int) -> Void)?
     private var ready = false
     private var queued: [() -> Void] = []
 
@@ -76,6 +78,23 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         }
     }
 
+    /// Run `DN.<call>` with arguments and get back what it returns (a dictionary), once the page is ready.
+    func request(_ js: String, _ args: [String: Any], _ done: @escaping ([String: Any]?, String?) -> Void) {
+        whenReady { [weak self] in
+            self?.web.callAsyncJavaScript("return " + js, arguments: args, in: nil, in: .page) { r in
+                switch r {
+                case .success(let v): done(v as? [String: Any], nil)
+                case .failure(let e): NSLog("page: \(e)"); done(nil, "\(e)")
+                }
+            }
+        }
+    }
+
+    /// Edits made outside (base and theirs: {tex, path, files, bibs}) marked on the page as suggestions by `author`.
+    func suggest(base: [String: Any], theirs: [String: Any], author: [String: String], _ done: @escaping ([String: Any]?) -> Void) {
+        request("DN.suggestFrom(base, theirs, author)", ["base": base, "theirs": theirs, "author": author]) { r, _ in done(r) }
+    }
+
     /// Show the block at this offset of a file.
     func reveal(_ offset: Int, file: String) { whenReady { [weak self] in self?.call("DN.reveal(\(offset), \(Self.js(file)))") } }
     func focus() { window?.makeFirstResponder(web); call("DN.focus()") }
@@ -113,6 +132,9 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         case "image":
             if let name = body["name"] as? String, let b64 = body["data"] as? String, let d = Data(base64Encoded: b64) { onImage?(name, d) }
         case "chooseFigure": onChooseFigure?()
+        case "ask":
+            onAsk?(body["prompt"] as? String ?? "", body["noEdit"] as? Bool ?? false, body["text"] as? String ?? "", body["file"] as? String ?? "",
+                   (body["from"] as? NSNumber)?.intValue ?? -1, (body["to"] as? NSNumber)?.intValue ?? -1)
         case "open":
             if let s = body["url"] as? String, let u = URL(string: s), ["http", "https", "mailto"].contains(u.scheme ?? "") {
                 NSWorkspace.shared.open(u)
