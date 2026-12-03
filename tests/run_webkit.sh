@@ -9,6 +9,8 @@
 #   tests/run_webkit.sh arxiv      the project's arXiv upload
 #   tests/run_webkit.sh ask        what the page's Ask sends to the agent
 #   tests/run_webkit.sh templates  every template, and the project switched to each journal's, typeset
+#   tests/run_webkit.sh tools      the font menu, Insert, special characters, the counts, the messages, an Office font
+#                                  installed (in a folder of the test's), and the redline saved as PDF, Word and LaTeX
 # through the app's DOCNIMBLE_TEST hook. Build the app first (apps/macos/build_app.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -34,6 +36,10 @@ elif [ "$MODE" = agent ] || [ "$MODE" = word ] || [ "$MODE" = arxiv ] || [ "$MOD
     ask) EXTRA=(DOCNIMBLE_TEST_ASK=1); SCRIPT=webkit_ask.js ;;
     templates) EXTRA=(DOCNIMBLE_TEST_TEMPLATES="$T/templates") ;;
   esac
+elif [ "$MODE" = tools ]; then
+  cp fixtures/sample.tex "$T/main.tex"
+  SCRIPT=webkit_tools.js; ORIG=fixtures/sample.tex
+  EXTRA=(DOCNIMBLE_TEST_TOOLS="$T" DOCNIMBLE_TEST_FONTS_DIR="$T/fonts")
 elif [ "${1:-}" = features ]; then
   cp -R fixtures/project/ "$T/"
   SCRIPT=webkit_features.js; ORIG=fixtures/project
@@ -59,9 +65,9 @@ r = json.load(open(sys.argv[1]))
 if r.get("error"): sys.exit("script failed: " + r["error"])
 assert not r["dirty"], "still unsaved after saving: %s" % r["dirty"]
 s = {k: v for k, v in r["script"].items() if k != "save"}
-for k in ("versions", "agent", "word", "arxiv", "asked"):
+for k in ("versions", "agent", "word", "arxiv", "asked", "tools", "header", "keys"):
     if k in r: s[k] = r[k]
 if "agent" in r: s["agent"].pop("buffer", None)
 if s: print(json.dumps(s, indent=1, ensure_ascii=False))
 PY
-if [ -d "$ORIG" ]; then diff -ru -x out.json -x .docnimble -x '*.docx' -x figures -x '*.aux' -x '*.log' -x '*.fls' -x '*.fdb_latexmk' -x '*.bbl' -x '*.blg' -x '*.pdf' -x '*.synctex.gz' -x '*.zip' -x .git -x CLAUDE.md -x AGENTS.md -x GEMINI.md "$ORIG" "$T" || true; else diff "$ORIG" "$T/main.tex" || true; fi
+if [ -d "$ORIG" ]; then diff -ru -x out.json -x .docnimble -x '*.docx' -x figures -x '*.aux' -x '*.log' -x '*.fls' -x '*.fdb_latexmk' -x '*.bbl' -x '*.blg' -x '*.pdf' -x '*.synctex.gz' -x '*.zip' -x fonts -x '*.tex.bak' -x .git -x CLAUDE.md -x AGENTS.md -x GEMINI.md "$ORIG" "$T" || true; else diff "$ORIG" "$T/main.tex" || true; fi

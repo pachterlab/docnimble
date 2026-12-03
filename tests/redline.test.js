@@ -112,3 +112,19 @@ test('a whole list taken out comes back as a list', () => {
     assert.equal(ul.querySelectorAll('li.rl-del-block').length, 2);
     assert.equal(ul.previousElementSibling.textContent, 'Before.');
 });
+
+test('a redline becomes tracked changes for Word', () => {
+    const D = require('../apps/macos/Resources/web/docx.js');
+    const r = redline(doc('The quick brown fox jumps.\n\nGone paragraph here.'), doc('The slow brown fox jumps.\n\nA new paragraph entirely different.'));
+    const copy = r.b.cloneNode(true);
+    copy._dnState = r.b._dnState;
+    R.asSuggestions(copy, 'Ann');
+    assert.equal(copy.querySelectorAll('.rl-ins, .rl-del, .rl-ins-block, .rl-del-block').length, 0);
+    const xml = D.write(copy, { katex, author: 'Ann', font: 'Aptos' }).parts['word/document.xml'];
+    const ins = Array.from(xml.matchAll(/<w:ins [^>]*w:author="Ann"[^>]*>(.*?)<\/w:ins>/g)).map(m => m[1].replace(/<[^>]+>/g, ''));
+    const del = Array.from(xml.matchAll(/<w:del [^>]*w:author="Ann"[^>]*>(.*?)<\/w:del>/g)).map(m => m[1].replace(/<[^>]+>/g, ''));
+    assert.ok(ins.includes('slow'), ins);
+    assert.ok(del.includes('quick'), del);
+    assert.ok(ins.some(t => t.includes('A new paragraph entirely different.')), ins);
+    assert.ok(del.some(t => t.includes('Gone paragraph here.')), del);
+});

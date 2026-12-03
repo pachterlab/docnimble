@@ -89,7 +89,7 @@ final class VersionHistory: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private let header = PaneHeader("")
     private let prev = NSButton(), next = NSButton()
     private let restoreButton = NSButton(title: "Restore This Version", target: nil, action: nil)
-    private let pdfButton = NSButton(title: "Redline PDF", target: nil, action: nil)
+    private let exportButton = NSButton(title: "Export Redline", target: nil, action: nil)
     private let spinner = NSProgressIndicator()
     private(set) var versions: [Version] = []
     private var ready = false
@@ -158,13 +158,16 @@ final class VersionHistory: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             b.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
             b.contentTintColor = Theme.ink(0.65)
         }
-        for b in [restoreButton, pdfButton] { b.bezelStyle = .inline; b.controlSize = .small; b.font = Theme.font(11, .medium); b.target = self }
+        for b in [restoreButton, exportButton] { b.bezelStyle = .inline; b.controlSize = .small; b.font = Theme.font(11, .medium); b.target = self }
         restoreButton.action = #selector(restore)
         restoreButton.toolTip = "Go back to this version (the document as it is now is kept as a version first)"
-        pdfButton.action = #selector(redlinePDF)
-        pdfButton.toolTip = "Typeset the redline with latexdiff"
+        exportButton.action = #selector(exportMenu(_:))
+        exportButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+        exportButton.imagePosition = .imageTrailing
+        exportButton.symbolConfiguration = .init(pointSize: 8, weight: .semibold)
+        exportButton.toolTip = "Save this redline: as a PDF, as a Word document with tracked changes, or typeset with latexdiff"
         spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false
-        for v in [prev, next, spinner, pdfButton, restoreButton] { header.items.addArrangedSubview(v) }
+        for v in [prev, next, spinner, exportButton, restoreButton] { header.items.addArrangedSubview(v) }
 
         let right = NSView()
         for v in [header, web] { v.translatesAutoresizingMaskIntoConstraints = false; right.addSubview(v) }
@@ -258,7 +261,7 @@ final class VersionHistory: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func refresh() {
         let rows = table.selectedRowIndexes.sorted()
         restoreButton.isHidden = !(rows.count == 1 && rows[0] > 0)
-        pdfButton.isHidden = rows.count != 2
+        exportButton.isHidden = rows.count != 2
         prev.isHidden = rows.count != 2; next.isHidden = rows.count != 2
         whenReady { [self] in
             switch rows.count {
@@ -348,17 +351,148 @@ final class VersionHistory: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         }
     }
 
-    /// The redline typeset: latexdiff of the two versions' files (with their \input files flattened in), typeset in a
-    /// folder of its own with the project's pictures and styles found from its folder; opened in the PDF viewer.
-    @objc private func redlinePDF() {
+    // MARK: exporting the redline
+
+    @objc private func exportMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        for (title, sel) in [("PDF of This Redline…", #selector(exportPagePDF)), ("Word Document with Tracked Changes…", #selector(exportWord)),
+                             ("Typeset PDF (latexdiff)…", #selector(exportLatexdiffPDF)), ("LaTeX Source (latexdiff)…", #selector(exportLatexdiffTeX))] {
+            let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            i.target = self
+            menu.addItem(i)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
+    }
+
+    /// The two rows compared: the older and the newer.
+    private var pair: (older: Int, newer: Int)? {
         let rows = table.selectedRowIndexes.sorted()
-        guard rows.count == 2, redlining == nil else { return }
+        return rows.count == 2 ? (rows[1], rows[0]) : nil
+    }
+
+    /// Ask where to save the redline (`ext`), then `save` it there.
+    private func choose(_ ext: String, _ message: String, _ save: @escaping (URL) -> Void) {
+        guard let p = pair else { return }
+        let main = (doc(p.newer)["path"] as? String ?? "main.tex") as NSString
+        let slug = { (row: Int) in row == 0 ? "current" : self.versions[row - 1].name.replacingOccurrences(of: #"[^A-Za-z0-9]+"#, with: "-", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "-")) }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.init(filenameExtension: ext) ?? .data]
+        panel.nameFieldStringValue = (main.lastPathComponent as NSString).deletingPathExtension + "-redline-" + slug(p.older) + "-to-" + slug(p.newer) + "." + ext
+        panel.directoryURL = root
+        panel.message = message
+        panel.beginSheetModal(for: window) { r in if r == .OK, let u = panel.url { save(u) } }
+    }
+
+    /// The redline as it shows here, paginated.
+    @objc private func exportPagePDF() {
+        choose("pdf", "The redline as it shows here: added text in red and underlined, taken-out text struck through.") { [self] url in
+            savePagePDF(to: url) { ok in
+                if ok { NSWorkspace.shared.activateFileViewerSelecting([url]) } else { self.alert("Couldn't save the redline", "The PDF couldn't be made.") }
+            }
+        }
+    }
+
+    private var printed: ((Bool) -> Void)?
+
+    func savePagePDF(to url: URL, done: @escaping (Bool) -> Void) {
+        printed = done
+        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+        info.jobDisposition = .save
+        info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url
+        info.horizontalPagination = .fit
+        info.verticalPagination = .automatic
+        info.isVerticallyCentered = false
+        for m in [\NSPrintInfo.topMargin, \NSPrintInfo.bottomMargin, \NSPrintInfo.leftMargin, \NSPrintInfo.rightMargin] { info[keyPath: m] = 40 }
+        let op = web.printOperation(with: info)
+        op.showsPrintPanel = false
+        op.showsProgressPanel = false
+        // WebKit prints nothing unless its view has a size
+        op.view?.frame = web.bounds
+        op.runModal(for: window, delegate: self, didRun: #selector(printed(_:success:context:)), contextInfo: nil)
+    }
+
+    // (called on the print operation's own thread)
+    @objc private func printed(_ op: NSPrintOperation, success: Bool, context: UnsafeMutableRawPointer?) {
+        DispatchQueue.main.async { [self] in
+            let done = printed
+            printed = nil
+            done?(success)
+        }
+    }
+
+    /// The redline as a Word document: the newer version with the changes from the older as tracked changes, by the
+    /// newer version's author, to accept or reject in Word.
+    @objc private func exportWord() {
+        choose("docx", "The newer version, with what changed since the older one as Word's tracked changes.") { [self] url in
+            saveWord(to: url) { [self] error in
+                if let error { alert("Couldn't make the Word document", error) } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            }
+        }
+    }
+
+    /// `done` gets nil once it is written, else what went wrong.
+    func saveWord(to url: URL, done: @escaping (String?) -> Void) {
+        guard let p = pair else { done("Choose two versions."); return }
+        let v = p.newer == 0 ? nil : versions[p.newer - 1]
+        let author = v.map { $0.author.isEmpty ? $0.name : $0.author } ?? (DocumentController.me["name"] ?? "Docnimble")
+        let opts: [String: Any] = ["id": String(UUID().uuidString.prefix(8)).lowercased(), "title": header.title.stringValue, "author": author,
+                                   "date": ISO8601DateFormatter().string(from: v?.date ?? Date()),
+                                   "font": Fonts.forWord(Fonts.main(of: doc(p.newer)["tex"] as? String ?? "")) ?? ""]
+        web.callAsyncJavaScript("return RL.exportWord(opts)", arguments: ["opts": opts], in: nil, in: .page) { [self] r in
+            guard case .success(let value) = r, let d = value as? [String: Any], let parts = d["parts"] as? [String: String] else {
+                done("\(r)"); return
+            }
+            let media = d["media"] as? [[String: Any]] ?? []
+            spinner.startAnimation(nil)
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let result = Result { try WordFile.write(parts: parts, media: media, root: root, to: url) }
+                DispatchQueue.main.async { [self] in
+                    spinner.stopAnimation(nil)
+                    switch result {
+                    case .success: done(nil)
+                    case .failure(let e): done(e.localizedDescription)
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func exportLatexdiffPDF() {
+        choose("pdf", "The redline typeset by LaTeX: latexdiff marks the changes in the document's own layout.") { [self] url in
+            latexdiff(typeset: true) { [self] made in
+                guard let made else { return }
+                do {
+                    if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                    try FileManager.default.copyItem(at: made, to: url)
+                    NSWorkspace.shared.open(url)
+                } catch { alert("Couldn't save \(url.lastPathComponent)", error.localizedDescription) }
+            }
+        }
+    }
+
+    @objc private func exportLatexdiffTeX() {
+        choose("tex", "latexdiff's marked-up LaTeX (with the \\input files brought in), which journals ask for with a revision.") { [self] url in
+            latexdiff(typeset: false) { [self] made in
+                guard let made else { return }
+                do {
+                    if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                    try FileManager.default.copyItem(at: made, to: url)
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } catch { alert("Couldn't save \(url.lastPathComponent)", error.localizedDescription) }
+            }
+        }
+    }
+
+    /// The redline made by latexdiff from the two versions' files (with their \input files flattened in), in a
+    /// folder of its own; typeset there (the project's pictures and styles found from its folder) when `typeset`.
+    /// `done` gets the .tex, or the PDF (nil when it failed; the failure is shown).
+    func latexdiff(typeset: Bool, done: @escaping (URL?) -> Void) {
+        guard let p = pair, redlining == nil else { return }
         guard let latexdiff = Typesetter.find("latexdiff"), let latexmk = Typesetter.find("latexmk") else {
             alert("latexdiff wasn't found", "It comes with MacTeX and TeX Live. Install one of them, then try again.")
             return
         }
-        let older = rows[1], newer = rows[0]
-        let a = doc(older), b = doc(newer)
+        let a = doc(p.older), b = doc(p.newer)
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Docnimble-redline-" + UUID().uuidString)
         let main = b["path"] as? String ?? "main.tex"
         func put(_ d: [String: Any], in dir: URL) throws {
@@ -379,7 +513,7 @@ final class VersionHistory: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let folder = root.appendingPathComponent((main as NSString).deletingLastPathComponent).path
         env["TEXINPUTS"] = ".:" + folder + ":" + root.path + ":"
         env["BIBINPUTS"] = ".:" + folder + ":" + root.path + ":"
-        spinner.startAnimation(nil); pdfButton.isEnabled = false
+        spinner.startAnimation(nil); exportButton.isEnabled = false
         let oldMain = tmp.appendingPathComponent("old").appendingPathComponent(a["path"] as? String ?? main).path
         let newMain = tmp.appendingPathComponent("new").appendingPathComponent(main).path
         DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -403,21 +537,23 @@ final class VersionHistory: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                 return (p.terminationStatus, String(decoding: stdout == nil ? data + errData : errData, as: UTF8.self))
             }
             var (status, log) = run(latexdiff, ["--flatten", oldMain, newMain], in: tmp, stdout: out)
-            var pdf: URL?
+            var made: URL?
             if status == 0, var tex = Project.read(out) {
                 // the added text in red, underlined; the deleted in red, struck through
                 tex = tex.replacingOccurrences(of: "\\color{blue}\\uwave{#1}", with: "\\color{red}\\uline{#1}")
                 try? tex.write(to: out, atomically: true, encoding: .utf8)
-                let engine = tex.range(of: #"\\usepackage(\[[^\]]*\])?\{[^}]*(fontspec|unicode-math)"#, options: .regularExpression) != nil ? "-lualatex" : "-pdf"
-                (status, log) = run(latexmk, [engine, "-interaction=nonstopmode", out.lastPathComponent], in: out.deletingLastPathComponent())
-                let made = out.deletingPathExtension().appendingPathExtension("pdf")
-                if FileManager.default.fileExists(atPath: made.path) { pdf = made }
+                if typeset {
+                    let engine = tex.range(of: #"\\usepackage(\[[^\]]*\])?\{[^}]*(fontspec|unicode-math)"#, options: .regularExpression) != nil ? "-lualatex" : "-pdf"
+                    (status, log) = run(latexmk, [engine, "-interaction=nonstopmode", out.lastPathComponent], in: out.deletingLastPathComponent())
+                    let pdf = out.deletingPathExtension().appendingPathExtension("pdf")
+                    if FileManager.default.fileExists(atPath: pdf.path) { made = pdf }
+                } else { made = out }
             }
             DispatchQueue.main.async { [self] in
                 redlining = nil
-                spinner.stopAnimation(nil); pdfButton.isEnabled = true
-                if let pdf { NSWorkspace.shared.open(pdf) }
-                else { alert("Couldn't typeset the redline", log.split(separator: "\n").suffix(12).joined(separator: "\n")) }
+                spinner.stopAnimation(nil); exportButton.isEnabled = true
+                if made == nil { alert(typeset ? "Couldn't typeset the redline" : "latexdiff couldn't compare these versions", log.split(separator: "\n").suffix(12).joined(separator: "\n")) }
+                done(made)
             }
         }
     }

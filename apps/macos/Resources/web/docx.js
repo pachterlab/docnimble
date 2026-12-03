@@ -291,7 +291,7 @@ function texOfOmml(n) {
 
 // --- writing -------------------------------------------------------------------------------------------------------------
 
-/** The drawn page as the parts of a .docx. opts: {id (this export's), title, author, date (ISO), macros}.
+/** The drawn page as the parts of a .docx. opts: {id (this export's), title, author, date (ISO), macros, font}.
  *  Returns {parts: {path: xml}, media: [{name, path, src, width}]}: the app adds each picture as word/media/<name>,
  *  sized from its file (`width`: of the text width, or 0 for its own size), replacing __CX_<name>__/__CY_<name>__. */
 function write(page, opts) {
@@ -559,7 +559,9 @@ function write(page, opts) {
         w.footnotes.map(f => '<w:footnote w:id="' + f.id + '"><w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>' +
             textRun(' ', {}) + f.runs + '</w:p></w:footnote>').join('') + '</w:footnotes>';
     parts['word/numbering.xml'] = header + numbering(w.lists);
-    parts['word/styles.xml'] = header + STYLES;
+    // the document's font (\setmainfont), else Times New Roman
+    const font = opts.font ? esc(opts.font) : '';
+    parts['word/styles.xml'] = header + (font ? STYLES.replace(/"Times New Roman"/g, '"' + font + '"') : STYLES);
     parts['word/settings.xml'] = header + '<w:settings xmlns:w="' + NS.w + '"><w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>';
     parts['word/_rels/document.xml.rels'] = header + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
         ['styles', 'numbering', 'comments', 'footnotes', 'settings'].map((t, k) => '<Relationship Id="rId' + (k + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/' + t + '" Target="' + t + '.xml"/>').join('') +

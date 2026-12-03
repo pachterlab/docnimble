@@ -34,6 +34,7 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
         chooser.symbolConfiguration = .init(pointSize: 9, weight: .semibold)
         let run = NSStackView(views: [runButton, chooser]); run.spacing = 2
         updateRunButton()
+        NotificationCenter.default.addObserver(forName: Settings.changed, object: nil, queue: .main) { [weak self] _ in self?.updateRunButton() }
         for v in [run, barButton("arrow.clockwise", "Restart shell", self, #selector(restart))] { header.items.addArrangedSubview(v) }
 
         for v in [header, term] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
@@ -64,7 +65,7 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
     }
 
     func terminate() { if started { term.terminate() } }
-    /// Hide the shell (the Problems tab is showing), keeping the header with its tabs.
+    /// Hide the shell (the Messages or Git tab is showing), keeping the header with its tabs.
     func setTerminalHidden(_ h: Bool) { term.isHidden = h; header.items.isHidden = h }
     func focus() { window?.makeFirstResponder(term) }
     /// The program in the foreground of the shell (an agent), nil while the shell waits at its prompt.
@@ -112,8 +113,16 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
     // MARK: the agent
 
     private var agent: String {
-        get { UserDefaults.standard.string(forKey: "terminal.agent") ?? "claude" }
-        set { UserDefaults.standard.set(newValue, forKey: "terminal.agent"); updateRunButton() }
+        get { Settings.agent }
+        set { Settings.agent = newValue }
+    }
+
+    /// Run the agent once the shell has had a moment to start (Settings: start the agent when a document opens).
+    func startAgentSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.foregroundCommand == nil else { return }
+            self.runAgent()
+        }
     }
     private func updateRunButton() {
         let name = agent.split(separator: " ").first.map(String.init) ?? agent
@@ -148,7 +157,7 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
         }
     }
 
-    @objc private func runAgent() {
+    @objc func runAgent() {
         let cmd = agent, name = cmd.split(separator: " ").first.map(String.init) ?? cmd
         let go = { [weak self] in
             guard let self = self else { return }
@@ -185,6 +194,10 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
         let custom = NSMenuItem(title: isCustom ? "Custom: \(agent)…" : "Custom Command…", action: #selector(customAgent), keyEquivalent: "")
         custom.target = self; custom.state = isCustom ? .on : .off
         menu.addItem(custom)
+        menu.addItem(.separator())
+        let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
 
@@ -210,6 +223,8 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
         DispatchQueue.main.async { w.attachedSheet?.makeFirstResponder(field) }
     }
 
+    @objc private func openSettings() { SettingsWindow.show() }
+
     // MARK: LocalProcessTerminalViewDelegate
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     func setTerminalTitle(source: LocalProcessTerminalView, title t: String) {}
@@ -217,14 +232,4 @@ final class TerminalPanel: NSView, LocalProcessTerminalViewDelegate {
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         term.feed(text: "\r\n[process finished — press ↻ to start a new shell]\r\n")
     }
-}
-
-/// The coding agents the Run button knows how to start.
-private struct AIAgent {
-    let title, command, install: String
-    static let all = [
-        AIAgent(title: "Claude Code", command: "claude", install: "curl -fsSL https://claude.ai/install.sh | bash"),
-        AIAgent(title: "Codex (OpenAI)", command: "codex", install: "npm install -g @openai/codex"),
-        AIAgent(title: "Gemini CLI (Google)", command: "gemini", install: "npm install -g @google/gemini-cli"),
-    ]
 }

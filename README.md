@@ -19,10 +19,22 @@ Code, Codex, Gemini CLI) that edits the same `.tex` file. Docnimble is a sibling
   - links, inline maths, equations, footnotes, citations from your `.bib` and cross-references to sections,
     figures, tables and equations;
   - tables (cells, rows and columns) and figures (drop a picture on the page, drag to resize, edit the caption);
-  - comments, and **Suggesting** mode: your edits become tracked changes you or a co-author accept or reject.
+  - comments, and **Suggesting** (the toggle on the toolbar, ⇧⌘E): your edits become tracked changes you or a
+    co-author accept or reject, one by one in the margin or with **Accept all** / **Reject all**.
     Both are written with the `changes` package (`\added`, `\deleted`, `\replaced`, `\highlight[comment=…]`), so they
     typeset too;
-  - find and replace, and its own undo.
+  - **Insert** (the menu and the toolbar), as in Google Docs: pictures, tables, equations, footnotes, citations,
+    cross-references, links, comments, lists, quotations, code, theorems, lemmas, definitions and proofs (declared
+    in the preamble when they aren't), special characters, today's date, a horizontal line, a page break and a
+    table of contents;
+  - the document's font: LaTeX's own, the TeX Gyre fonts, any font on the Mac, or one of Microsoft Office's (Aptos,
+    Calibri, ...), which Docnimble installs in ~/Library/Fonts when you choose it. It is set with fontspec, so the
+    document typesets with LuaLaTeX;
+  - find and replace, ⌘A for the whole page, and its own undo.
+- **The same shortcuts in both panes** (Format menu): ⌘B, ⌘I, ⌘U, ⌘⇧X, ⌘. and ⌘, (superscript and subscript), ⌘⇧8
+  and ⌘⇧7 (lists), ⌘K (link), ⌘M and ⌘⇧M (maths), ⌘⌥F (footnote), ⌘⌥M (comment). In the source they wrap the
+  selected LaTeX (`\textbf{…}`; again to take it off) and add a package it needs.
+- **Counts:** the words and characters in the document, and in the selection when there is one (in either pane).
 - **The two panes stay in step as you type.** An edit on the page becomes LaTeX in the source. Only the paragraphs
   you touched are rewritten, and they keep their line breaks; everything else stays exactly as written. Packages
   your edits need are added to the preamble. An edit in the source redraws the page. Click a paragraph to find its
@@ -30,22 +42,24 @@ Code, Codex, Gemini CLI) that edits the same `.tex` file. Docnimble is a sibling
 - **Projects with several files:** `\input` and `\include` files are drawn in place on the page and saved back to
   their own files. Open a chapter and Docnimble finds the main file (or reads `% !TEX root = …`).
 - **Typeset (⌘T):** runs `latexmk` and shows the exact PDF in the PDF tab. ⌘-click the PDF to jump to the source,
-  or press ⌥⌘J to find the source line in the PDF (SyncTeX). Errors and warnings are listed under Problems and
-  marked on their lines.
+  or press ⌥⌘J to find the source line in the PDF (SyncTeX). Errors and warnings are listed under Messages and
+  marked on their lines, with the app's notes (typeset, exported, the agent's edits, fonts installed).
 - **Terminal (bottom):** a shell in the document's folder, with a Run button for your agent (Claude Code, Codex,
-  Gemini CLI). While a document is open, Docnimble writes instructions for the agent (`CLAUDE.md`, `AGENTS.md`,
+  Gemini CLI, or a command of your own; the default is set in Settings, ⌘,, which can also start it when a document
+  opens). While a document is open, Docnimble writes instructions for the agent (`CLAUDE.md`, `AGENTS.md`,
   `GEMINI.md`, only where the folder has none) and removes them on close. When the agent changes a file, both panes
   show it.
 - **Versions (⌥⌘S, ⌥⇧⌘H):** name the current version, as in Google Docs, and go back to any named version later
   (the text as it is then is kept as a version first). In Version History, choose one version to read it, or two
   (⌘-click) to see a redline of what changed: added text in red and underlined, removed text in red and struck
-  through, with buttons to step through the changes. **Redline PDF** typesets the same comparison with `latexdiff`.
+  through, with buttons to step through the changes. **Export Redline** saves it as a PDF as shown, as a Word document with
+  the changes as tracked changes, or typeset by `latexdiff` (PDF, or its marked-up LaTeX for a journal).
   Versions are kept in the document's folder, in `.docnimble/versions/`.
-- **The agent's edits as suggestions.** Select a passage and press **✦ Ask** (⇧⌘A): pick Tighten, Fix grammar,
+- **The agent's edits as suggestions.** Select a passage, on the page or in the source, and press **✦ Ask** (⇧⌘A): pick Tighten, Fix grammar,
   Clarify, Check the maths or Explain, or type a request. It goes to the agent in the terminal with the file, the
   lines and the passage. When the agent (or anything else outside Docnimble) changes a file, its edits appear on the
   page as suggestions by the agent, to accept or reject like a co-author's; your unsaved edits stay as they are.
-  Turn this off under Docnimble ▸ Show Outside Edits as Suggestions.
+  Turn this off with **Agent edits as suggestions** on the page's toolbar.
 - **Word round trip.** File ▸ Export as Word Document makes a .docx for co-authors: headings with their numbers,
   formatting, lists, tables, figures and captions, footnotes, the references, equations as Word equations, and your
   suggestions and comments as Word's tracked changes and comments. When their copy comes back, File ▸ Import Word
@@ -86,13 +100,14 @@ tests/run_webkit.sh word              # to Word and back: a co-author's edits as
 tests/run_webkit.sh arxiv             # the arXiv upload, typeset on its own
 tests/run_webkit.sh ask               # what ✦ Ask sends to the agent
 tests/run_webkit.sh templates         # every template, and a document switched into each journal's, typeset
+tests/run_webkit.sh tools             # fonts, Insert, special characters, counts, messages, redline exports
 ```
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `apps/macos/Sources/Docnimble/` | the app (Swift/AppKit): window, project, sidebar, source editor, page view, PDF and SyncTeX, terminal and problems, templates |
+| `apps/macos/Sources/Docnimble/` | the app (Swift/AppKit): window, project, sidebar, source editor, page view, PDF and SyncTeX, terminal and messages, settings, fonts, templates |
 | `apps/macos/Resources/web/latex.js` | LaTeX → blocks → editable page, and the page → LaTeX |
 | `apps/macos/Resources/web/redline.js`, `redline.html` | the redline of two versions, and the version history's page |
 | `apps/macos/Resources/web/merge.js` | someone else's edits (an agent's, a co-author's) as suggestions on the page |

@@ -123,6 +123,8 @@ body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
 #page .dn-comment { background: transparent; padding: 0 0 0 9px; border-left: 2px solid var(--line); border-radius: 0; font-style: italic; }
 #page .dn-verbatim { color: var(--ink); }
 #page .dn-command { display: inline-block; padding: 1px 7px; }
+#page .dn-hrule { display: block; height: 0; margin: 12px 0; padding: 0; border: 0; border-top: 1px solid var(--ink); background: none;
+  font-size: 0; color: transparent; overflow: hidden; border-radius: 0; }
 #page .dn-pagebreak { display: block; text-align: center; background: none; border-top: 1px dashed var(--line); border-radius: 0; padding-top: 2px; }
 #page .dn-atom.dn-raw { display: inline; padding: 0 4px; margin: 0; font-size: 0.75em; vertical-align: 1px; }
 #page .dn-atom.dn-comment { display: inline-block; width: 0.7em; height: 0.9em; margin: 0 1px; padding: 0; border: 0;
@@ -225,7 +227,6 @@ body.has-margin #margin { display: block; }
 #page mark.dn-highlight { background: rgba(255, 214, 64, 0.38); color: inherit; border-radius: 2px; }
 #page .dn-hot { outline: 2px solid var(--accent); outline-offset: 1px; }
 #page .dn-atom.dn-cmt { font-size: 0.8em; cursor: pointer; vertical-align: super; }
-body.suggesting #mode { background: rgba(46, 125, 50, 0.16); color: #2e7d32; }
 
 /* theorems, proofs, frames, files */
 #page .dn-theorem, #page .dn-proof { margin: 0.8em 0; }
@@ -259,7 +260,22 @@ body.suggesting #mode { background: rgba(46, 125, 50, 0.16); color: #2e7d32; }
 [hidden] { display: none !important; }
 
 /* --- asking the agent --- */
-#toolbar button.ask { font-weight: 600; color: var(--accent); }
+#toolbar button.ask { font-weight: 600; color: var(--accent); gap: 5px; }
+#toolbar button.ask .kbd { font-weight: 400; font-size: 11px; opacity: 0.6; }
+#insert { width: 74px; }
+#toolbar button.wide { white-space: nowrap; gap: 4px; }
+#toolbar button.check .box { width: 12px; height: 12px; border: 1.3px solid currentColor; border-radius: 3px; opacity: 0.7;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 10px; line-height: 1; }
+#toolbar button.check.on .box { background: var(--accent); border-color: var(--accent); color: #fff; opacity: 1; }
+#toolbar button.check.on .box::after { content: "✓"; }
+body.suggesting #mode { color: #2e7d32; background: rgba(46, 125, 50, 0.14); font-weight: 600; }
+body.suggesting #mode .box { background: #2e7d32; border-color: #2e7d32; }
+#font-family { width: 150px; }
+#chars { width: 360px; }
+#chars-input { width: 100%; margin: 6px 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--paper); color: var(--ink); font: 13px -apple-system, sans-serif; }
+#chars-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 2px; max-height: 240px; overflow-y: auto; }
+#chars-grid button { height: 30px; border: 0; border-radius: 4px; background: transparent; color: var(--ink); font: 17px KaTeX_Main, "Times New Roman", serif; cursor: default; }
+#chars-grid button:hover { background: var(--accent-soft); color: var(--accent); }
 #ask { width: 400px; }
 #ask-input { width: 100%; resize: vertical; font: 13px -apple-system, sans-serif; padding: 6px; border: 1px solid var(--line);
   border-radius: 5px; background: var(--desk); color: var(--ink); outline: none; }

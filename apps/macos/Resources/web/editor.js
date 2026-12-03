@@ -53,6 +53,9 @@ window.DN = {
         const caret = opts.keep ? caretPosition() : null;
         lastOpts = opts;
         state = L.render(L.parse(tex, opts), page, { katex: window.katex, base: opts.base || '', me: opts.me || null });
+        showFont();
+        if (opts.outside !== undefined) setOutside(!!opts.outside);
+        updateChanges();
         dirty = false;
         clearTimeout(syncTimer);
         undoStack.length = 0; redoStack.length = 0;
@@ -80,6 +83,12 @@ window.DN = {
         return true;
     },
     focus() { page.focus(); },
+    /** Edit ▸ Select All (⌘A) with the page in front: the whole page, or all of a popover's field. */
+    selectAll() {
+        const f = document.activeElement;
+        if (f && f.closest('input, textarea, .pop')) { if (f.select) f.select(); return; }
+        selectPage();
+    },
     exec(cmd, value) { run(cmd, value); },
     undo() { undo(); },
     redo() { redo(); },
@@ -87,11 +96,54 @@ window.DN = {
     setMode(m) { setMode(m); },
     /** A picture the app saved into the project (dropped or chosen): a figure for it after the caret's block. */
     insertFigure(path) { insertFigure(path); },
+    /** Insert ▸ an item (the menu bar's Insert menu, and the toolbar's). */
+    insert(kind) { insertKind(kind); },
+    /** A selection in the source pane, shown on the page: the blocks drawn from `from`..`to` of `file` (all: the
+     *  whole page); nothing (from < 0) clears a selection put there before. */
+    selectSource(from, to, file, all) {
+        const sel = window.getSelection();
+        mirrored = true;
+        clearTimeout(mirrorTimer);
+        mirrorTimer = setTimeout(() => { mirrored = false; }, 400);
+        if (from < 0) { if (mirrorShown) sel.removeAllRanges(); mirrorShown = false; return; }
+        const r = document.createRange();
+        if (all) { selectPage(); mirrorShown = true; return; }
+        else {
+            // the page's blocks of that file the selection overlaps (top level: in the page or an \input file)
+            const want = file || state.doc.path;
+            const blocks = Array.from(page.querySelectorAll('[data-from]')).filter(el => (el.dataset.file || state.doc.path) === want &&
+                (el.parentNode === page || el.parentNode.classList.contains('dn-include')) && +el.dataset.to > from && +el.dataset.from < to);
+            const a = blocks[0], b = blocks[blocks.length - 1];
+            if (!a) { if (mirrorShown) sel.removeAllRanges(); mirrorShown = false; return; }
+            r.setStart(a, 0);
+            r.setEnd(b, b.childNodes.length);
+        }
+        sel.removeAllRanges(); sel.addRange(r);
+        mirrorShown = true;
+    },
+    /** Whether outside edits (the agent's) show as suggestions: the toolbar's toggle. */
+    setOutside(on) { setOutside(on); },
+    /** The font menu: the fonts installed on the Mac, Office's (installed when chosen), and the TeX Gyre fonts
+     *  ([name, the Mac font the page shows it with]). */
+    setFonts(installed, office, gyre) { fonts = { installed, office, gyre }; fillFonts(); },
     scrollToOutline(i) {
         const h = page.querySelectorAll('h1,h2,h3,h4,h5')[i];
         if (h) { h.scrollIntoView({ block: 'start', behavior: 'smooth' }); h.classList.remove('dn-flash'); void h.offsetWidth; h.classList.add('dn-flash'); }
     },
 };
+
+/** The whole page selected, the title too (WebKit's own select all stays inside the editable text). */
+function selectPage() {
+    // from the first character to the last, as a drag would make it: WebKit draws a selection whose ends are in
+    // text, not always one around the page's elements
+    const texts = [];
+    const w = document.createTreeWalker(page, NodeFilter.SHOW_TEXT, { acceptNode: n => /\S/.test(n.data) ? 1 : 3 });
+    for (let n = w.nextNode(); n; n = w.nextNode()) texts.push(n);
+    const r = document.createRange();
+    if (texts.length) { r.setStart(texts[0], 0); r.setEnd(texts[texts.length - 1], texts[texts.length - 1].data.length); }
+    else r.selectNodeContents(page);
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+}
 
 /** Where the caret is: the top-level block and the characters before it there. */
 function caretPosition() {
@@ -191,14 +243,16 @@ toolbar.addEventListener('click', e => {
     if (b) run(b.dataset.cmd);
 });
 
+document.getElementById('insert').addEventListener('change', e => {
+    const v = e.target.value; e.target.value = '';
+    if (v) insertKind(v);
+});
+document.getElementById('font-family').addEventListener('change', e => post('font', { family: e.target.value }));
+
 for (const [id, cmd] of [['block-style', 'formatBlock'], ['font-size', 'fontSize']]) {
     document.getElementById(id).addEventListener('change', e => { restoreSelection(); run(cmd, e.target.value); page.focus(); });
 }
-document.getElementById('mode').addEventListener('change', e => { setMode(e.target.value); page.focus(); });
-document.getElementById('changes').addEventListener('change', e => {
-    const v = e.target.value; e.target.value = '';
-    if (v === 'accept') resolveAll(true); else if (v === 'reject') resolveAll(false);
-});
+document.getElementById('mode').addEventListener('click', () => { setMode(mode === 'suggest' ? 'edit' : 'suggest'); page.focus(); });
 document.getElementById('table-ops').addEventListener('change', e => {
     const v = e.target.value; e.target.value = '';
     restoreSelection(); tableOp(v);
@@ -231,6 +285,9 @@ function run(cmd, value) {
     case 'figure': post('chooseFigure'); return;
     case 'comment': addComment(); return;
     case 'ask': openAsk(); return;
+    case 'acceptAll': resolveAll(true); updateChanges(); return;
+    case 'rejectAll': resolveAll(false); updateChanges(); return;
+    case 'outside': setOutside(!outsideOn); post('outside', { on: outsideOn }); return;
     case 'indent': case 'outdent': if (inList()) { record(); document.execCommand(cmd); } break;
     case 'formatBlock': record(); document.execCommand('formatBlock', false, '<' + value + '>'); break;
     case 'removeFormat':
@@ -271,11 +328,18 @@ document.addEventListener('keydown', e => {
     const k = e.key.toLowerCase();
     if (k === 'f' && !e.shiftKey && !e.altKey) { e.preventDefault(); openFind(); return; }
     if (k === 'g' && !find.hidden) { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); return; }
+    // ⌘A: the whole page, the title too (outside a field of a popover or the toolbar)
+    if (k === 'a' && !e.shiftKey && !e.altKey && !document.activeElement.closest('input, textarea, select, .pop')) {
+        e.preventDefault();
+        selectPage();
+        return;
+    }
     if (!page.contains(document.activeElement) && document.activeElement !== page) return;
     if (k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     let cmd = null;
     if (e.altKey) { if (k === 'm' || e.code === 'KeyM') cmd = 'comment'; else if (e.code === 'KeyF') cmd = 'footnote'; }
-    else if (e.shiftKey) cmd = { x: 'strikeThrough', m: 'equation', a: 'ask', 7: 'insertOrderedList', 8: 'insertUnorderedList' }[k] || null;
+    // with Shift, 7 and 8 come as & and *: by the key
+    else if (e.shiftKey) cmd = { x: 'strikeThrough', m: 'equation', a: 'ask' }[k] || { Digit7: 'insertOrderedList', Digit8: 'insertUnorderedList' }[e.code] || null;
     else cmd = { b: 'bold', i: 'italic', u: 'underline', '.': 'superscript', ',': 'subscript', k: 'link', m: 'math' }[k] || null;
     if (!cmd) return;
     e.preventDefault();
@@ -434,6 +498,166 @@ function insertFigure(path) {
     const key = uniqueLabel('fig:' + slug(name));
     const tex = '\\begin{figure}[h]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{' + path + '}\n  \\caption{Caption.}\n  \\label{' + key + '}\n\\end{figure}';
     insertBlocks(L.renderFragment(tex, page));
+}
+
+// --- suggestions: accept or reject them all; the agent's edits as suggestions or not -------------------------------
+
+let outsideOn = true;
+
+function setOutside(on) {
+    outsideOn = on;
+    document.getElementById('outside').classList.toggle('on', on);
+}
+
+/** Accept all and Reject all, usable when the page has suggestions. */
+function updateChanges() {
+    const any = !!page.querySelector('.dn-added, .dn-deleted, .dn-replaced');
+    for (const id of ['accept-all', 'reject-all']) document.getElementById(id).disabled = !any;
+}
+
+// --- Insert: the menu's items, put at the caret -----------------------------------------------------------------------
+
+const INSERT_BLOCKS = {
+    quote: '\\begin{quote}\nQuotation.\n\\end{quote}',
+    code: '\\begin{verbatim}\ncode\n\\end{verbatim}',
+    theorem: '\\begin{theorem}\nStatement.\n\\end{theorem}',
+    lemma: '\\begin{lemma}\nStatement.\n\\end{lemma}',
+    definition: '\\begin{definition}\nDefinition.\n\\end{definition}',
+    proof: '\\begin{proof}\nProof.\n\\end{proof}',
+    hrule: '\\hrule',
+    pagebreak: '\\newpage',
+    toc: '\\tableofcontents',
+};
+
+function insertKind(kind) {
+    page.focus();
+    restoreSelection();
+    if (kind === 'chars') { openChars(); return; }
+    if (kind === 'date') {
+        record();
+        document.execCommand('insertText', false, new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' }));
+        markDirty();
+        return;
+    }
+    const tex = INSERT_BLOCKS[kind];
+    if (!tex) { run(kind); return; }          // figure, table, equation, footnote, cite, ...: the toolbar's commands
+    record();
+    const nodes = L.renderFragment(tex, page);
+    insertBlocks(nodes);
+    // the caret in its paragraph, emptied to type in (typing over the placeholder selected, WebKit would replace the
+    // paragraph with the theorem's italics as \textit); the code block's text selected
+    const p = nodes[0] && nodes[0].querySelector('p');
+    const r = document.createRange();
+    if (p) { p.replaceChildren(document.createElement('br')); r.setStart(p, 0); r.collapse(true); }
+    else if (nodes[0] && nodes[0].tagName === 'PRE') r.selectNodeContents(nodes[0]);
+    else return;
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+}
+
+// --- special characters: typed as they are when LaTeX takes them in text, else as maths -------------------------------
+
+const CHARS = [
+    // [characters, names] as text
+    ['—–…“”‘’«»§¶†‡•©®™°€£¥¢‰¿¡', 'em dash en dash ellipsis quote quote quote quote guillemet guillemet section paragraph dagger double-dagger bullet copyright registered trademark degree euro pound yen cent per-mille question exclamation'],
+    ['éèêëáàâäãåíìîïóòôöõøúùûüñçßæœšžčłÉÈÁÀÖÜÑÇÅØÆ', 'accents e acute grave circumflex umlaut tilde ring o slash n tilde c cedilla eszett ae oe s caron z caron c caron l stroke'],
+];
+const MATH_CHARS = [
+    ['αβγδεζηθικλμνξπρστυφχψωΓΔΘΛΞΠΣΦΨΩ', 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi pi rho sigma tau upsilon phi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Phi Psi Omega',
+        ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta', 'iota', 'kappa', 'lambda', 'mu', 'nu', 'xi', 'pi', 'rho', 'sigma', 'tau', 'upsilon', 'phi', 'chi', 'psi', 'omega',
+            'Gamma', 'Delta', 'Theta', 'Lambda', 'Xi', 'Pi', 'Sigma', 'Phi', 'Psi', 'Omega']],
+    ['±×÷≤≥≠≈≡∼≅∝∞∑∏∫√∂∇∈∉⊂⊆∪∩∅∀∃¬∧∨⊗⊕∘·ℓℏ', 'plus-minus times divide less-equal greater-equal not-equal approximately identical similar congruent proportional infinity sum product integral root partial nabla in not-in subset subset-equal union intersection empty for-all exists not and or tensor direct-sum compose dot ell hbar',
+        ['pm', 'times', 'div', 'leq', 'geq', 'neq', 'approx', 'equiv', 'sim', 'cong', 'propto', 'infty', 'sum', 'prod', 'int', 'surd', 'partial', 'nabla', 'in', 'notin', 'subset', 'subseteq', 'cup', 'cap', 'emptyset',
+            'forall', 'exists', 'neg', 'wedge', 'vee', 'otimes', 'oplus', 'circ', 'cdot', 'ell', 'hbar']],
+    ['→←↔⇒⇐⇔↑↓↦ℝℕℤℚℂ⟨⟩', 'arrow right left both implies implied iff up down maps-to reals naturals integers rationals complex angle angle',
+        ['to', 'leftarrow', 'leftrightarrow', 'Rightarrow', 'Leftarrow', 'Leftrightarrow', 'uparrow', 'downarrow', 'mapsto', 'mathbb{R}', 'mathbb{N}', 'mathbb{Z}', 'mathbb{Q}', 'mathbb{C}', 'langle', 'rangle']],
+];
+const chars = document.getElementById('chars');
+const charsInput = document.getElementById('chars-input');
+const charsGrid = document.getElementById('chars-grid');
+let charsRange = null;
+
+function charList() {
+    const out = [];
+    for (const [cs, names] of CHARS) {
+        const ns = names.split(' ');
+        Array.from(cs).forEach((c, i) => out.push({ c, name: ns[i] || ns[0] || '', tex: null }));
+    }
+    for (const [cs, names, tex] of MATH_CHARS) {
+        const ns = names.split(' ');
+        Array.from(cs).forEach((c, i) => out.push({ c, name: (ns[i] || '') + ' ' + tex[i], tex: tex[i] }));
+    }
+    return out;
+}
+
+function fillChars() {
+    const q = charsInput.value.trim().toLowerCase();
+    charsGrid.replaceChildren(...charList().filter(x => !q || x.name.toLowerCase().includes(q) || x.c === q).map(x => {
+        const b = document.createElement('button');
+        b.textContent = x.c;
+        b.title = x.tex ? '$\\' + x.tex + '$ (maths)' : x.name;
+        b.addEventListener('click', () => insertChar(x));
+        return b;
+    }));
+}
+
+function openChars() {
+    const sel = window.getSelection();
+    charsRange = sel.rangeCount && selectionInPage() ? sel.getRangeAt(0).cloneRange() : null;
+    chars.hidden = false;
+    charsInput.value = '';
+    fillChars();
+    place(chars, charsRange ? charsRange.getBoundingClientRect() : page.getBoundingClientRect());
+    charsInput.focus();
+}
+
+function insertChar(x) {
+    page.focus();
+    if (charsRange) { const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(charsRange); }
+    record();
+    if (x.tex) insertInline(L.inlineFragment('$\\' + x.tex + '$', page));
+    else { document.execCommand('insertText', false, x.c); markDirty(); }
+    const sel = window.getSelection();
+    if (sel.rangeCount) charsRange = sel.getRangeAt(0).cloneRange();
+}
+
+charsInput.addEventListener('input', fillChars);
+chars.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); chars.hidden = true; page.focus(); } });
+
+// --- the document's font: \setmainfont (fontspec), shown on the page -------------------------------------------------
+
+let fonts = { installed: [], office: [], gyre: [] };
+
+function fillFonts() {
+    const sel = document.getElementById('font-family');
+    const group = (label, names, note) => {
+        if (!names.length) return null;
+        const g = document.createElement('optgroup');
+        g.label = label;
+        for (const n of names) { const o = document.createElement('option'); o.value = n; o.textContent = n + (note || ''); g.appendChild(o); }
+        return g;
+    };
+    const first = document.createElement('option');
+    first.value = ''; first.textContent = 'Latin Modern';
+    sel.replaceChildren(first, ...[group('TeX fonts', fonts.gyre.map(g => g[0])), group('On this Mac', fonts.installed),
+        group('From Microsoft Office (installs it)', fonts.office)].filter(Boolean));
+    showFont();
+}
+
+/** The font the preamble sets (\setmainfont{…}), or '' for LaTeX's own. */
+function docFont() {
+    const m = state && /^[ \t]*\\setmainfont\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/m.exec(state.doc.pre || '');
+    return m ? m[1].trim() : '';
+}
+
+function showFont() {
+    const f = docFont();
+    const sel = document.getElementById('font-family');
+    if (f && !Array.from(sel.options).some(o => o.value === f)) {
+        const o = document.createElement('option'); o.value = f; o.textContent = f; sel.appendChild(o);
+    }
+    sel.value = f;
+    const shown = (fonts.gyre.find(g => g[0] === f) || [])[1] || f;
+    page.style.fontFamily = f ? '"' + shown.replace(/"/g, '') + '", KaTeX_Main, "Latin Modern Roman", Georgia, serif' : '';
 }
 
 // --- clicks: links, maths, footnotes, pictures, and showing the source --------------------------------------------
@@ -893,7 +1117,7 @@ function me() { return (state && state.me) || { id: 'me', name: 'Me' }; }
 
 function setMode(m) {
     mode = m === 'suggest' ? 'suggest' : 'edit';
-    document.getElementById('mode').value = mode;
+    document.getElementById('mode').classList.toggle('on', mode === 'suggest');
     document.body.classList.toggle('suggesting', mode === 'suggest');
     post('mode', { mode });
 }
@@ -1236,15 +1460,70 @@ function scheduleOutline(delay) {
 function sendOutline() {
     const items = Array.from(page.querySelectorAll('h1,h2,h3,h4,h5')).map((h, i) => ({
         index: i, level: +h.tagName[1], num: h.dataset.num || '', text: h.textContent.trim() }));
-    let words = 0;
-    const w = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
-    for (let n = w.nextNode(); n; n = w.nextNode()) {
-        if (n.parentElement.closest('.katex, .dn-raw, .dn-comment, .dn-chrome, .dn-verbatim, .dn-references, .dn-deleted, .dn-old, .dn-label, .dn-eqnum, .dn-caption-num')) continue;
-        const m = n.data.match(/[\p{L}\p{N}][\p{L}\p{N}'\u2019-]*/gu);
-        if (m) words += m.length;
-    }
-    post('outline', { items, words });
+    const c = countText(page, null);
+    post('outline', { items, words: c.words, chars: c.chars });
+    updateChanges();
 }
+
+const NOT_COUNTED = '.katex, .dn-raw, .dn-comment, .dn-chrome, .dn-verbatim, .dn-references, .dn-deleted, .dn-old, .dn-label, .dn-eqnum, .dn-caption-num, .dn-margin';
+
+/** Words and characters (with the spaces between words) of the text under `root`, or of the part of it in `range`:
+ *  not maths, comments, LaTeX shown as written, or deleted suggestions. */
+function countText(root, range) {
+    let words = 0, chars = 0, gap = false;
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+        if (range && !range.intersectsNode(n)) continue;
+        if (n.parentElement.closest(NOT_COUNTED)) continue;
+        let t = n.data;
+        if (range) {
+            if (n === range.endContainer) t = t.slice(0, range.endOffset);
+            if (n === range.startContainer) t = t.slice(range.startOffset);
+        }
+        const m = t.match(/[\p{L}\p{N}][\p{L}\p{N}'\u2019-]*/gu);
+        if (m) words += m.length;
+        // spaces collapsed as on the page; one between text nodes that a space separates
+        const s = t.replace(/\s+/g, ' ');
+        const body = s.trim();
+        if (!body) { if (s) gap = true; continue; }
+        if (chars && (gap || /^\s/.test(s))) chars++;
+        chars += Array.from(body).length;
+        gap = /\s$/.test(s);
+    }
+    return { words, chars };
+}
+
+/** Where a selection on the page is in the source, for the source pane to select too: the blocks it touches
+ *  ({file, from, to}), or all of the main file ({all}) when it is the whole page. */
+function sourceSpan(r) {
+    const whole = document.createRange();
+    whole.selectNodeContents(page);
+    const t = r.toString().trim();
+    if (t && t === whole.toString().trim()) return { all: true };
+    const tops = Array.from(page.querySelectorAll('[data-from]')).filter(el =>
+        (el.parentNode === page || el.parentNode.classList.contains('dn-include')) && r.intersectsNode(el));
+    if (!tops.length) return {};
+    const file = tops[0].dataset.file || state.doc.path;
+    const same = tops.filter(el => (el.dataset.file || state.doc.path) === file);
+    return { file, from: +same[0].dataset.from, to: +same[same.length - 1].dataset.to };
+}
+
+// the selection's words and characters, for the header (nothing selected: the document's)
+let selectionTimer = null;
+// a selection put on the page from the source pane (selectSource): not counted as the page's
+let mirrored = false, mirrorShown = false, mirrorTimer = null;
+document.addEventListener('selectionchange', () => {
+    clearTimeout(selectionTimer);
+    if (mirrored) return;
+    mirrorShown = false;
+    selectionTimer = setTimeout(() => {
+        if (!(page.contains(document.activeElement) || document.activeElement === page)) return;
+        const sel = window.getSelection();
+        const r = sel.rangeCount && selectionInPage() && !sel.isCollapsed ? sel.getRangeAt(0) : null;
+        const c = r ? countText(page, r) : { words: 0, chars: 0 };
+        post('selection', Object.assign(c, r ? sourceSpan(r) : {}));
+    }, 150);
+});
 
 // --- the agent: a passage to work on, and its edits as suggestions ----------------------------------------------------
 
@@ -1371,6 +1650,7 @@ document.addEventListener('mousedown', e => {
     if (!pk.hidden && !pk.contains(e.target)) closePicker();
     if (!tm.hidden && !tm.contains(e.target) && !e.target.closest('[data-cmd=table]')) tm.hidden = true;
     if (!ask.hidden && !ask.contains(e.target) && !e.target.closest('[data-cmd=ask]')) { ask.hidden = true; askRange = null; }
+    if (!chars.hidden && !chars.contains(e.target)) chars.hidden = true;
     if (!handle.hidden && e.target !== handle && !(e.target.closest && e.target.closest('img.dn-graphic'))) hidePictureHandle();
 });
 

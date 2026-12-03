@@ -10,8 +10,14 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
     var onEdited: (([String: String]) -> Void)?
     /// The page was clicked on a block drawn from the source between these offsets of a file.
     var onReveal: ((String, Int, Int) -> Void)?
-    /// The headings ({index, level, num, text}) and the number of words.
-    var onOutline: (([[String: Any]], Int) -> Void)?
+    /// The headings ({index, level, num, text}) and the numbers of words and characters.
+    var onOutline: (([[String: Any]], Int, Int) -> Void)?
+    /// The words and characters selected on the page (nil: nothing is).
+    var onSelection: (((words: Int, chars: Int)?) -> Void)?
+    /// Where the page's selection is in the source: a file and offsets, or all of the main file.
+    var onSourceSpan: ((_ file: String, _ from: Int, _ to: Int, _ all: Bool) -> Void)?
+    /// A font chosen for the document (its family; "" for LaTeX's own).
+    var onFont: ((String) -> Void)?
     /// A picture dropped or pasted on the page: its name and bytes.
     var onImage: ((String, Data) -> Void)?
     var onChooseFigure: (() -> Void)?
@@ -25,7 +31,7 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         let controller = WKUserContentController()
         config.userContentController = controller
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        web = WKWebView(frame: .zero, configuration: config)
+        web = PageWebView(frame: .zero, configuration: config)
         super.init(frame: frame)
         controller.add(WeakHandler(self), name: "dn")
         web.navigationDelegate = self
@@ -52,7 +58,7 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         let folder = project.root
         let base = folder.absoluteString.hasSuffix("/") ? folder.absoluteString : folder.absoluteString + "/"
         let opts: [String: Any] = ["base": base, "keep": keep, "path": project.main, "files": project.texFiles,
-                                   "bibs": project.bibFiles, "me": me]
+                                   "bibs": project.bibFiles, "me": me, "outside": DocumentController.suggestsOutsideEdits]
         let tex = project.buffers[project.main]?.text ?? ""
         whenReady { [weak self] in
             guard let self else { return }
@@ -95,6 +101,16 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         request("DN.suggestFrom(base, theirs, author)", ["base": base, "theirs": theirs, "author": author]) { r, _ in done(r) }
     }
 
+    /// The fonts the page's font menu offers: those installed, and Office's that Docnimble can install.
+    func setFonts(installed: [String], office: [String]) {
+        whenReady { [weak self] in
+            self?.web.callAsyncJavaScript("DN.setFonts(installed, office, gyre)", arguments: ["installed": installed, "office": office,
+                "gyre": Fonts.texGyre.map { [$0.0, $0.1] }], in: nil, in: .page) { r in
+                if case .failure(let e) = r { NSLog("fonts: \(e)") }
+            }
+        }
+    }
+
     /// Show the block at this offset of a file.
     func reveal(_ offset: Int, file: String) { whenReady { [weak self] in self?.call("DN.reveal(\(offset), \(Self.js(file)))") } }
     func focus() { window?.makeFirstResponder(web); call("DN.focus()") }
@@ -128,7 +144,21 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
             if let from = (body["from"] as? NSNumber)?.intValue, let to = (body["to"] as? NSNumber)?.intValue {
                 onReveal?(body["file"] as? String ?? "", from, to)
             }
-        case "outline": onOutline?(body["items"] as? [[String: Any]] ?? [], (body["words"] as? NSNumber)?.intValue ?? 0)
+        case "outline": onOutline?(body["items"] as? [[String: Any]] ?? [], (body["words"] as? NSNumber)?.intValue ?? 0, (body["chars"] as? NSNumber)?.intValue ?? 0)
+        case "selection":
+            let w = (body["words"] as? NSNumber)?.intValue ?? 0, c = (body["chars"] as? NSNumber)?.intValue ?? 0
+            onSelection?(c > 0 ? (w, c) : nil)
+            if c > 0 {
+                let all = body["all"] as? Bool ?? false
+                if all || body["from"] != nil {
+                    onSourceSpan?(body["file"] as? String ?? "", (body["from"] as? NSNumber)?.intValue ?? 0, (body["to"] as? NSNumber)?.intValue ?? 0, all)
+                }
+            }
+        case "font": onFont?(body["family"] as? String ?? "")
+        case "outside":
+            // the toolbar's "Agent edits as suggestions", for every window
+            DocumentController.suggestsOutsideEdits = body["on"] as? Bool ?? true
+            NotificationCenter.default.post(name: Settings.changed, object: nil)
         case "image":
             if let name = body["name"] as? String, let b64 = body["data"] as? String, let d = Data(base64Encoded: b64) { onImage?(name, d) }
         case "chooseFigure": onChooseFigure?()
@@ -152,6 +182,12 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         ready = false
         w.reload()
     }
+}
+
+/// The page's web view: Edit ▸ Select All (⌘A) selects the whole page, the title too; WebKit's own stays inside
+/// the editable text.
+private final class PageWebView: WKWebView {
+    @objc override func selectAll(_ sender: Any?) { evaluateJavaScript("DN.selectAll()") }
 }
 
 /// The message handler, held weakly: WKUserContentController keeps its handlers.

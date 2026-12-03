@@ -996,6 +996,7 @@ function renderBlock(b, state) {
         el.textContent = b.src;
         if (b.kind === 'command' && /^\\(newpage|clearpage|cleardoublepage|pagebreak)\b/.test(b.src)) el.classList.add('dn-pagebreak');
         if (b.kind === 'command' && /^\\tableofcontents\b/.test(b.src)) el.classList.add('dn-toc');
+        if (b.kind === 'command' && /^\\hrule\b/.test(b.src)) el.classList.add('dn-hrule');
         if (b.kind === 'command' && /^\\(bibliography|printbibliography)\b/.test(b.src)) {
             // the references list, filled in by number() from the .bib files
             el.className = 'dn-references';
@@ -1749,6 +1750,8 @@ function serializeBlock(el, state, need) {
         const closeSrc = entry && entry.b.closeSrc !== undefined ? entry.b.closeSrc : close;
         const inner = serializeBlocks(el, state, need, el.dataset.trailing !== undefined ? el.dataset.trailing : '\n', '\n');
         if (!inner.trim()) return '';
+        // a theorem or a proof put on the page: declared in the preamble when it isn't (withPackages)
+        if (need && (THEOREMS[env.replace('*', '')] || env === 'proof')) need.add('thm:' + env.replace('*', ''));
         return openSrc + inner + closeSrc;
     }
     if (tag === 'PRE') return '\\begin{verbatim}\n' + el.textContent.replace(/\n$/, '') + '\n\\end{verbatim}';
@@ -1989,6 +1992,18 @@ function withPackages(pre, need, state) {
         const name = me && me.id === id ? me.name : other ? other.name : id;
         const color = me && me.id === id && me.color ? ', color=' + me.color : other && other.color ? ', color=' + other.color : '';
         line['author:' + id] = '\\definechangesauthor[name={' + name + '}' + color + ']{' + id + '}';
+    }
+    // theorems and proofs: amsthm, and \newtheorem for each kind not declared (classes such as llncs declare them)
+    const declares = /\\documentclass\s*(\[[^\]]*\])?\s*\{(llncs|svjour3?|svmult|lipics[^}]*)\}/.test(pre);
+    const thms = Array.from(need).filter(x => x.startsWith('thm:')).map(x => x.slice(4));
+    if (thms.length && !declares) {
+        if (!/\\(usepackage|RequirePackage)(\[[^\]]*\])?\{[^}]*\b(amsthm|ntheorem)\b/.test(pre) &&
+            !/\\documentclass\s*(\[[^\]]*\])?\s*\{(amsart|amsbook|amsproc)\}/.test(pre)) missing.push('\\usepackage{amsthm}');
+        for (const t of thms) {
+            if (t === 'proof') continue;
+            if (new RegExp('\\\\(newtheorem\\*?|declaretheorem)\\s*(\\[[^\\]]*\\])?\\s*\\{' + t + '\\}').test(pre)) continue;
+            missing.push('\\newtheorem{' + t + '}{' + THEOREMS[t] + '}');
+        }
     }
     for (const p of ['xcolor', 'ulem', 'hyperref', 'changes'].concat(Object.keys(line).filter(k => k.startsWith('author:')))) {
         if (p.startsWith('author:')) { if (line[p]) missing.push(line[p]); continue; }

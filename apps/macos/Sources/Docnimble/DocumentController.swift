@@ -1,14 +1,15 @@
 import AppKit
+import PDFKit
 import UniformTypeIdentifiers
 import WebKit
 
 /// A document's window: the sidebar (outline, files), the LaTeX source, the page (or the PDF), and under them the
-/// terminal and the problems of the last typesetting run.
+/// terminal, the messages (the last typesetting run's problems and the app's notes) and git.
 ///
 /// The .tex files are the document. The two panes stay in step as you type: an edit in the source draws the page
 /// again a moment later; an edit on the page goes back into the source as LaTeX (latex.js rewrites only the
 /// paragraphs edited there). ⌘S writes the edited files. A change on disk (an agent in the terminal) shows in both.
-final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation {
+final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation, NSSplitViewDelegate {
     private(set) var window: NSWindow!
     private let sidebar = Sidebar()
     private let source = SourceEditor()
@@ -20,6 +21,12 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
     private let pageHeader = PaneHeader("Page")
     private let status = NSTextField(labelWithString: "")
     private let words = NSTextField(labelWithString: "")
+    /// The document's words and characters (from the page), and the selection's (in either pane) when there is one.
+    private var counts = (words: 0, chars: 0)
+    private var selected: (words: Int, chars: Int)?
+    private let empty = EmptyState()
+    private var lastMe = DocumentController.me
+    private var keys: Any?
     private let spinner = NSProgressIndicator()
     private let view = NSSegmentedControl(labels: ["Page", "PDF"], trackingMode: .selectOne, target: nil, action: nil)
     private let outer = NSSplitView()
@@ -44,7 +51,11 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
     private var testAskedMessage: String?
     /// Edits to the files from outside (the agent in the terminal, a sync) show as suggestions to accept or reject.
     static var suggestsOutsideEdits: Bool {
-        get { UserDefaults.standard.object(forKey: "suggestOutsideEdits") as? Bool ?? true }
+        get {
+            // the agent test is about suggestions, whatever this Mac's setting
+            if ProcessInfo.processInfo.environment["DOCNIMBLE_TEST_AGENT"] != nil { return true }
+            return UserDefaults.standard.object(forKey: "suggestOutsideEdits") as? Bool ?? true
+        }
         set { UserDefaults.standard.set(newValue, forKey: "suggestOutsideEdits") }
     }
     var onClose: ((DocumentController) -> Void)?
@@ -67,20 +78,55 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
             guard let self else { return }
             self.showSource(file.isEmpty ? (self.project?.main ?? "") : file, range: NSRange(location: from, length: max(0, to - from)))
         }
-        page.onOutline = { [weak self] items, n in
+        page.onOutline = { [weak self] items, n, chars in
             self?.sidebar.setOutline(items)
-            self?.words.stringValue = n == 1 ? "1 word" : "\(n.formatted()) words"
+            self?.counts = (n, chars)
+            self?.updateCounts()
         }
+        page.onSelection = { [weak self] c in self?.selected = c; self?.updateCounts() }
+        // a selection on the page selects its LaTeX in the source (the whole file for ⌘A)
+        page.onSourceSpan = { [weak self] file, from, to, all in
+            guard let self, let proj = self.project else { return }
+            let path = all ? proj.main : (file.isEmpty ? proj.main : file)
+            guard proj.buffer(path) != nil else { return }
+            self.showSource(path, range: nil)
+            self.source.select(all ? NSRange(location: 0, length: (self.source.string as NSString).length) : NSRange(location: from, length: max(0, to - from)))
+        }
+        source.onSelection = { [weak self] text in
+            guard let self else { return }
+            self.selected = text.map { Self.counts(ofLatex: $0) }
+            self.updateCounts()
+            // shown on the page too: the paragraphs selected, or the whole page for all of the main file
+            let r = self.source.text.selectedRange(), whole = r.length > 0 && r.length == (self.source.string as NSString).length
+            let all = whole && self.current == self.project?.main
+            self.page.call("DN.selectSource(\(r.length > 0 ? r.location : -1), \(NSMaxRange(r)), \(PageView.js(self.current)), \(all))")
+        }
+        page.onFont = { [weak self] family in self?.setDocumentFont(family) }
         page.onImage = { [weak self] name, data in self?.addPicture(name: name, data: data) }
         page.onChooseFigure = { [weak self] in self?.chooseFigure() }
         page.onAsk = { [weak self] prompt, noEdit, text, file, from, to in self?.ask(prompt, noEdit: noEdit, text: text, file: file, from: from, to: to) }
+        // a new name for comments and suggestions: the page's authors again
+        NotificationCenter.default.addObserver(forName: Settings.changed, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.project != nil else { return }
+            self.page.call("DN.setOutside(\(Self.suggestsOutsideEdits))")
+            guard self.lastMe != Self.me else { return }
+            self.lastMe = Self.me
+            self.renderPage(keep: true)
+        }
+        // the formatting shortcuts (⌘B, ⌘I, ...) in the source pane, before the menus take them (⌘, is Settings there)
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self, e.window === self.window, self.window.firstResponder === self.source.text, self.project != nil,
+                  let cmd = Self.shortcut(e) else { return e }
+            self.formatSource(cmd)
+            return nil
+        }
         bottom.git.beforeAction = { [weak self] done in guard let self else { return }; self.save(then: done) }
         bottom.git.afterPull = { [weak self] in self?.checkDisk(); self?.history?.reload() }
         bottom.git.afterCommit = { [weak self] in self?.history?.reload() }
         sidebar.onHeading = { [weak self] i in self?.showPage(); self?.page.call("DN.scrollToOutline(\(i))") }
         sidebar.onFile = { [weak self] path in self?.openInProject(path) }
         pdf.onSource = { [weak self] file, line in self?.showSourceLine(file, line) }
-        bottom.problems.onSelect = { [weak self] p in
+        bottom.messages.onSelect = { [weak self] p in
             guard let self, let f = p.file, let line = p.line, let proj = self.project else { return }
             self.showSourceLine(proj.url(f), line)
         }
@@ -93,7 +139,12 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         save.toolTip = "Write the edits to the .tex files (⌘S)"
         view.target = self; view.action = #selector(switchView)
         view.selectedSegment = 0; view.controlSize = .small; view.font = Theme.font(11)
-        for l in [status, words] { l.font = Theme.font(11); l.textColor = .secondaryLabelColor }
+        for l in [status, words] {
+            l.font = Theme.font(11); l.textColor = .secondaryLabelColor
+            // they give way (truncated) before the buttons do, in a narrow pane
+            l.lineBreakMode = .byTruncatingTail
+            l.setContentCompressionResistancePriority(.defaultLow - 10, for: .horizontal)
+        }
         spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false
         let versions = barButton("clock.arrow.circlepath", "Version history: named versions, and what changed between them (⌥⇧⌘H)", self, #selector(showVersionHistory(_:)))
         for v in [words, status, spinner, versions, save, typeset] { pageHeader.items.addArrangedSubview(v) }
@@ -115,16 +166,22 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                                          v.topAnchor.constraint(equalTo: pageBox.topAnchor), v.bottomAnchor.constraint(equalTo: pageBox.bottomAnchor)])
         }
         pdf.isHidden = true
+        empty.translatesAutoresizingMaskIntoConstraints = false
+        pageBox.addSubview(empty)
+        NSLayoutConstraint.activate([empty.leadingAnchor.constraint(equalTo: pageBox.leadingAnchor), empty.trailingAnchor.constraint(equalTo: pageBox.trailingAnchor),
+                                     empty.topAnchor.constraint(equalTo: pageBox.topAnchor), empty.bottomAnchor.constraint(equalTo: pageBox.bottomAnchor)])
+        empty.open.target = self; empty.open.action = #selector(openDocument(_:))
+        empty.new.target = self; empty.new.action = #selector(newDocument(_:))
         let right = column(pageHeader, pageBox)
         panes.isVertical = true
         panes.dividerStyle = .thin
         for v in [side, left, right] { panes.addArrangedSubview(v) }
-        panes.autosaveName = "DocnimblePanes3"
+        panes.delegate = self
         panes.setHoldingPriority(.defaultLow + 2, forSubviewAt: 0)
         outer.isVertical = false
         outer.dividerStyle = .thin
         outer.addArrangedSubview(panes); outer.addArrangedSubview(bottom)
-        outer.autosaveName = "DocnimbleTerminal"
+        outer.delegate = self
         outer.setHoldingPriority(.defaultLow - 1, forSubviewAt: 0)
         outer.setHoldingPriority(.defaultLow + 1, forSubviewAt: 1)
         bottom.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
@@ -133,18 +190,58 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         w.contentView = outer
         w.setFrameAutosaveName("DocnimbleWindow")
         if !w.setFrameUsingName("DocnimbleWindow") { w.center() }
-        DispatchQueue.main.async { [self] in
-            // first run: a narrow sidebar, the panes side by side, the terminal a quarter of the height
-            if UserDefaults.standard.object(forKey: "NSSplitView Subview Frames DocnimblePanes3") == nil {
-                panes.setPosition(190, ofDividerAt: 0)
-                panes.setPosition(190 + (panes.bounds.width - 190) * 0.42, ofDividerAt: 1)
-            }
-            if UserDefaults.standard.object(forKey: "NSSplitView Subview Frames DocnimbleTerminal") == nil {
-                outer.setPosition(outer.bounds.height * 0.74, ofDividerAt: 0)
+        updateEdited()
+        sendFonts()
+    }
+
+    /// The font menu on the page: the installed fonts now, Office's once they are read.
+    private func sendFonts() {
+        page.setFonts(installed: Fonts.installed(), office: [])
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let office = Fonts.office().keys.sorted()
+            DispatchQueue.main.async {
+                let have = Set(Fonts.installed())
+                self?.page.setFonts(installed: Fonts.installed(), office: office.filter { !have.contains($0) })
             }
         }
-        updateEdited()
     }
+
+    /// The document's font, from the page's font menu: \setmainfont in the main file ("" for LaTeX's own). One of
+    /// Office's fonts is installed first, when the user agrees.
+    private func setDocumentFont(_ family: String) {
+        guard let proj = project else { return }
+        let apply = { [self] in
+            page.flush { [self] files in
+                if let files { pageEdited(files) }
+                guard let b = proj.buffers[proj.main] else { return }
+                let t = Fonts.setting(b.text, to: family)
+                guard t != b.text else { return }
+                b.text = t
+                if current == proj.main { source.setText(t) }
+                renderPage(keep: true)
+                updateEdited()
+                note(family.isEmpty ? "The document is in LaTeX's own font again" : "The document's font is \(family) (fontspec; it typesets with LuaLaTeX)")
+            }
+        }
+        guard let files = Fonts.office()[family], !Fonts.installed().contains(family) else { apply(); return }
+        let a = NSAlert()
+        a.messageText = "Install \(family)?"
+        a.informativeText = "\(family) comes with Microsoft Office, which keeps it to itself. To set the document in it, on the page and in the PDF, Docnimble copies its \(files.count) file\(files.count == 1 ? "" : "s") to your Fonts folder (~/Library/Fonts), where every app can use it.\n\nCo-authors need \(family) installed too to typeset the document."
+        a.addButton(withTitle: "Install"); a.addButton(withTitle: "Cancel")
+        a.beginSheetModal(for: window) { [self] r in
+            guard r == .alertFirstButtonReturn else { renderPage(keep: true); return }
+            do {
+                let n = try Fonts.install(family)
+                bottom.note("Installed \(family) (\(n) file\(n == 1 ? "" : "s")) in " + Fonts.userFolder.path)
+                // the font menu again, once the system has the new font
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.sendFonts() }
+                apply()
+            } catch { alert("Couldn't install \(family)", error.localizedDescription) }
+        }
+    }
+
+    /// Where the terminal starts when it opens: the bottom fifth of the window.
+    private static let terminalTop: CGFloat = 0.8
 
     private func column(_ header: NSView, _ body: NSView) -> NSView {
         let v = NSView()
@@ -158,7 +255,50 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         return v
     }
 
-    func showWindow() { window.makeKeyAndOrderFront(nil) }
+    private var placed = false
+    /// The split views placed (sizes they report after this are the user's, and kept).
+    private var laidOut = false
+
+    func showWindow() {
+        window.makeKeyAndOrderFront(nil)
+        guard !placed else { return }
+        placed = true
+        place(tries: 30)
+    }
+
+    // The sizes of the panes, kept by Docnimble (an NSSplitView's autosave doesn't reliably come back): the terminal's
+    // share of the window's height (a fifth at first), the sidebar's width, and the source's share of the panes.
+    private static var layout: (terminal: CGFloat, sidebar: CGFloat, source: CGFloat) {
+        let d = UserDefaults.standard
+        let t = d.double(forKey: "layout.terminal"), w = d.double(forKey: "layout.sidebar"), s = d.double(forKey: "layout.source")
+        return (t > 0.05 && t < 0.9 ? t : 1 - terminalTop, d.object(forKey: "layout.sidebar") == nil ? 190 : w, s > 0.1 && s < 0.9 ? s : 0.42)
+    }
+
+    /// The split views take a position only once they have laid themselves out in the window shown, a moment after it
+    /// appears: tried again until they do.
+    private func place(tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
+            let l = Self.layout
+            window.contentView?.layoutSubtreeIfNeeded()
+            panes.setPosition(l.sidebar, ofDividerAt: 0)
+            panes.setPosition(l.sidebar + (panes.bounds.width - l.sidebar) * l.source, ofDividerAt: 1)
+            outer.setPosition(outer.bounds.height * (1 - l.terminal), ofDividerAt: 0)
+            outer.layoutSubtreeIfNeeded()
+            let done = abs(panes.arrangedSubviews[0].frame.width - l.sidebar) < 2 && abs(bottom.frame.height - outer.bounds.height * l.terminal) < 3
+            if done || tries <= 1 { laidOut = true } else { place(tries: tries - 1) }
+        }
+    }
+
+    /// A divider dragged (or the window resized): its sizes, for the next window.
+    func splitViewDidResizeSubviews(_ n: Notification) {
+        guard laidOut, window.isVisible, outer.bounds.height > 100, panes.bounds.width > 100 else { return }
+        let d = UserDefaults.standard
+        // a terminal closed (⌃`) keeps the size it had open
+        if bottom.frame.height >= 60 { d.set(bottom.frame.height / outer.bounds.height, forKey: "layout.terminal") }
+        let side = panes.arrangedSubviews[0].frame.width, src = panes.arrangedSubviews[1].frame.width
+        d.set(side, forKey: "layout.sidebar")
+        if panes.bounds.width - side > 100 { d.set(src / (panes.bounds.width - side), forKey: "layout.source") }
+    }
 
     /// Who the user is in tracked changes and comments: an id (their initials), name and colour.
     static var me: [String: String] {
@@ -201,6 +341,8 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         updateSourceHeader()
         agentFiles = AgentInstructions.write(in: root)
         terminal.start(in: root.path, file: proj.url(current).path)
+        empty.isHidden = true
+        if Settings.startAgent { terminal.startAgentSoon() }
         bottom.git.set(folder: root)
         UserDefaults.standard.set(proj.mainURL.path, forKey: "lastFile")
         NSDocumentController.shared.noteNewRecentDocumentURL(proj.mainURL)
@@ -245,16 +387,6 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         source.reveal(line: line)
         page.reveal(source.offset(ofLine: line), file: path)
         source.focus()
-    }
-
-    func showWelcome() {
-        let a = NSAlert()
-        a.messageText = "Open a LaTeX document"
-        a.informativeText = "Docnimble edits LaTeX: as source on the left, and as a page you can edit like a word processor on the right."
-        a.addButton(withTitle: "Open…"); a.addButton(withTitle: "New Document…"); a.addButton(withTitle: "Cancel")
-        a.beginSheetModal(for: window) { [self] r in
-            if r == .alertFirstButtonReturn { openDocument(nil) } else if r == .alertSecondButtonReturn { newDocument(nil) }
-        }
     }
 
     @objc func openDocument(_ sender: Any?) {
@@ -383,6 +515,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
     }
 
     private func finishClose() {
+        if let k = keys { NSEvent.removeMonitor(k); keys = nil }
         terminal.terminate()
         typesetter.stop()
         watch?.invalidate()
@@ -479,7 +612,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                 do {
                     let v = try VersionStore(root: proj.root).create(name: name.isEmpty ? field.placeholderString ?? "Version" : name,
                                                                     author: Self.me["name"] ?? "", main: proj.main, files: snapshot(proj))
-                    status.stringValue = "Named “\(v.name)”"
+                    note("Named the version “\(v.name)”")
                     history?.reload()
                 } catch { alert("Couldn't name the version", error.localizedDescription) }
             }
@@ -524,7 +657,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                 source.setText(proj.buffers[current]?.text ?? "")
                 renderPage(keep: false)
                 updateEdited()
-                status.stringValue = "Restored “\(v.name)”"
+                note("Restored “\(v.name)”")
                 history?.reload(select: [""])
             }
         }
@@ -553,7 +686,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
             if let t = testAsked { t(msg); return }
             bottom.show(tab: 0)
             terminal.ask(msg)
-            status.stringValue = "Asked \(terminal.agentName)"
+            note("Asked \(terminal.agentName): " + prompt)
         }
     }
 
@@ -620,13 +753,113 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
             if redraw { renderPage(keep: true) }
             updateEdited()
             let n = (r["suggested"] as? NSNumber)?.intValue ?? 0, direct = r["direct"] as? [String] ?? []
-            status.stringValue = n + direct.count == 0 ? "\(who) changed " + changed.keys.sorted().joined(separator: ", ")
-                : "\(who)'s edits: \(n) suggestion\(n == 1 ? "" : "s")" + (direct.isEmpty ? "" : ", " + direct.joined(separator: "; "))
+            note(n + direct.count == 0 ? "\(who) changed " + changed.keys.sorted().joined(separator: ", ")
+                : "\(who)'s edits: \(n) suggestion\(n == 1 ? "" : "s")" + (direct.isEmpty ? "" : ", " + direct.joined(separator: "; ")))
+            let skipped = r["skipped"] as? [String] ?? []
+            if !skipped.isEmpty { note("\(who)'s edits not shown as suggestions (taken as they are): " + skipped.joined(separator: "; "), level: .warning) }
         }
     }
 
-    @objc func toggleOutsideSuggestions(_ sender: Any?) { Self.suggestsOutsideEdits.toggle() }
-    @objc func askAgent(_ sender: Any?) { page.call("DN.exec('ask')") }
+    /// ✦ Ask (⇧⌘A): about the selection on the page, or in the source when the source pane has the focus.
+    @objc func askAgent(_ sender: Any?) {
+        guard let proj = project else { return }
+        guard window.firstResponder === source.text else { page.call("DN.exec('ask')"); return }
+        let ns = source.string as NSString
+        var r = source.text.selectedRange()
+        // nothing selected: the paragraph the caret is in
+        if r.length == 0 {
+            let before = ns.range(of: "\n\n", options: .backwards, range: NSRange(location: 0, length: r.location))
+            let after = ns.range(of: "\n\n", options: [], range: NSRange(location: r.location, length: ns.length - r.location))
+            let a = before.location == NSNotFound ? 0 : NSMaxRange(before)
+            r = NSRange(location: a, length: (after.location == NSNotFound ? ns.length : after.location) - a)
+        }
+        let text = ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let path = current
+        AskPopover.show(near: source.text, range: r) { [weak self] prompt, noEdit in
+            guard let self, self.project === proj else { return }
+            self.ask(prompt, noEdit: noEdit, text: text, file: path, from: r.location, to: NSMaxRange(r))
+        }
+    }
+
+    /// Insert ▸ …: at the caret in the source when it has the focus, else on the page (shown first). Pictures,
+    /// tables and special characters, which have their own popovers, go on the page.
+    @objc func insert(_ sender: NSMenuItem) {
+        guard let kind = sender.representedObject as? String else { return }
+        if window.firstResponder === source.text, !["figure", "table", "chars"].contains(kind) { formatSource(kind); return }
+        showPage()
+        page.focus()
+        page.call("DN.insert(\(PageView.js(kind)))")
+    }
+
+    /// Format ▸ …: the selection on the page, or in the source.
+    @objc func format(_ sender: NSMenuItem) {
+        guard let cmd = sender.representedObject as? String else { return }
+        if window.firstResponder === source.text { formatSource(cmd) } else { page.focus(); page.call("DN.exec(\(PageView.js(cmd)))") }
+    }
+
+    /// The page's shortcuts (editor.js), by key: the command for a key press, nil for any other.
+    static func shortcut(_ e: NSEvent) -> String? {
+        let f = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard f.contains(.command), !f.contains(.control) else { return nil }
+        let k = e.charactersIgnoringModifiers?.lowercased() ?? ""
+        if f.contains(.option) { return ["m": "comment", "f": "footnote"][k] ?? (e.keyCode == 46 ? "comment" : e.keyCode == 3 ? "footnote" : nil) }
+        // with Shift, 7 and 8 come as & and *: by key code
+        if f.contains(.shift) { return ["x": "strikeThrough", "m": "equation"][k] ?? [26: "insertOrderedList", 28: "insertUnorderedList"][e.keyCode] }
+        return ["b": "bold", "i": "italic", "u": "underline", ".": "superscript", ",": "subscript", "k": "link", "m": "math"][k]
+    }
+
+    /// A formatting command or an Insert item on the selected LaTeX (⌘B again on \textbf{…} takes it off).
+    func formatSource(_ cmd: String) {
+        let wraps: [String: (String, String, String)] = [
+            "bold": ("\\textbf{", "}", ""), "italic": ("\\textit{", "}", ""), "underline": ("\\underline{", "}", ""),
+            "strikeThrough": ("\\sout{", "}", ""), "superscript": ("\\textsuperscript{", "}", ""), "subscript": ("\\textsubscript{", "}", ""),
+            "mono": ("\\texttt{", "}", ""), "math": ("$", "$", "x"), "footnote": ("\\footnote{", "}", "Footnote."),
+            "link": ("\\href{https://}{", "}", "link text"), "cite": ("\\cite{", "}", "key"), "ref": ("\\ref{", "}", "label"),
+            "comment": ("\\highlight[comment={Comment.}]{", "}", ""),
+        ]
+        let envs: [String: (String, String, String)] = [
+            "equation": ("equation", "", ""), "insertUnorderedList": ("itemize", "Item.", "\\item "), "insertOrderedList": ("enumerate", "Item.", "\\item "),
+            "quote": ("quote", "Quotation.", ""), "code": ("verbatim", "code", ""), "theorem": ("theorem", "Statement.", ""),
+            "lemma": ("lemma", "Statement.", ""), "definition": ("definition", "Definition.", ""), "proof": ("proof", "Proof.", ""),
+        ]
+        let lines = ["hrule": "\\hrule\n", "pagebreak": "\\newpage\n", "toc": "\\tableofcontents\n"]
+        if let w = wraps[cmd] {
+            source.wrap(w.0, w.1, placeholder: w.2)
+            // the package a command needs (the page adds them for its own edits)
+            if let pkg = ["strikeThrough": ("ulem", "\\usepackage[normalem]{ulem}"), "link": ("hyperref", "\\usepackage{hyperref}"),
+                          "comment": ("changes", "\\usepackage{changes}")][cmd] { usePackage(pkg.0, pkg.1) }
+        } else if let e = envs[cmd] { source.environment(e.0, placeholder: e.1, item: e.2) }
+        else if let l = lines[cmd] { source.insert(l) }
+        else if cmd == "date" { source.insert(Date().formatted(date: .long, time: .omitted)) }
+        else if cmd == "removeFormat" {
+            let r = source.text.selectedRange()
+            let plain = (source.string as NSString).substring(with: r)
+                .replacingOccurrences(of: #"\\(textbf|textit|emph|underline|sout|texttt|textsuperscript|textsubscript)\{([^{}]*)\}"#, with: "$2", options: .regularExpression)
+            source.text.insertText(plain, replacementRange: r)
+        }
+    }
+
+    /// `\usepackage` for a package the main file doesn't load yet, after its last \usepackage.
+    private func usePackage(_ name: String, _ line: String) {
+        guard let proj = project, let b = proj.buffers[proj.main] else { return }
+        let t = b.text
+        guard t.range(of: #"\\usepackage(\[[^\]]*\])?\{[^}]*\b"# + name + #"\b"#, options: .regularExpression) == nil,
+              let begin = t.range(of: "\\begin{document}") else { return }
+        let pre = t[..<begin.lowerBound]
+        let at = pre.range(of: #"\\usepackage[^\n]*\n"#, options: [.regularExpression, .backwards])?.upperBound ?? begin.lowerBound
+        let offset = t.utf16.distance(from: t.startIndex, to: at)
+        if current == proj.main {
+            // through the source pane, so it is undone with the edit and the selection stays put
+            let keep = source.text.selectedRange()
+            source.text.insertText(line + "\n", replacementRange: NSRange(location: offset, length: 0))
+            let n = (line as NSString).length + 1
+            source.text.setSelectedRange(keep.location >= offset ? NSRange(location: keep.location + n, length: keep.length) : keep)
+        } else {
+            b.text = String(t[..<at]) + line + "\n" + String(t[at...])
+            updateEdited()
+        }
+    }
 
     // MARK: Word
 
@@ -643,7 +876,8 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                 if let files { pageEdited(files) }
                 let id = String(UUID().uuidString.prefix(8)).lowercased()
                 let iso = ISO8601DateFormatter().string(from: Date())
-                page.request("DN.exportWord(opts)", ["opts": ["id": id, "title": window.title, "author": Self.me["name"] ?? "", "date": iso]]) { [self] r, err in
+                let font = Fonts.forWord(Fonts.main(of: proj.buffers[proj.main]?.text ?? "")) ?? ""
+                page.request("DN.exportWord(opts)", ["opts": ["id": id, "title": window.title, "author": Self.me["name"] ?? "", "date": iso, "font": font]]) { [self] r, err in
                     guard let parts = r?["parts"] as? [String: String] else { alert("Couldn't make the Word document", err ?? ""); return }
                     let media = r?["media"] as? [[String: Any]] ?? []
                     spinner.startAnimation(nil)
@@ -657,7 +891,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                             _ = try? VersionStore(root: proj.root).create(name: "Sent as Word: " + url.lastPathComponent, author: Self.me["name"] ?? "",
                                                                          main: proj.main, files: snapshot(proj))
                             history?.reload()
-                            status.stringValue = "Exported " + url.lastPathComponent
+                            note("Exported " + url.path)
                         }
                     }
                 }
@@ -696,6 +930,8 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                 var text = n == 0 ? "Nothing in \(url.lastPathComponent) differs from the document."
                     : "\(who)'s changes are on the page as \(n) suggestion\(n == 1 ? "" : "s"), with their comments. Accept or reject them in the margin."
                 if !skipped.isEmpty { text += "\n\nNot brought over (change these in the source): " + skipped.joined(separator: "; ") + "." }
+                note("Imported \(url.lastPathComponent): \(n) suggestion\(n == 1 ? "" : "s") from \(who)")
+                if !skipped.isEmpty { bottom.note("Not brought over from \(url.lastPathComponent): " + skipped.joined(separator: "; "), level: .warning) }
                 if sent == nil { text += "\n\nThis copy isn't one Docnimble sent out, so every difference from the document is marked." }
                 text += "\n\nThe document as it was is kept as the version “Before importing \(url.lastPathComponent)”."
                 alert("Imported \(url.lastPathComponent)", text)
@@ -738,7 +974,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
             }
             do { try tex.write(to: target, atomically: true, encoding: .utf8) } catch { alert("Couldn't write \(target.lastPathComponent)", error.localizedDescription); return }
             open(target)
-            status.stringValue = "Made \(target.lastPathComponent) from \(url.lastPathComponent)"
+            note("Made \(target.lastPathComponent) from \(url.lastPathComponent)")
         }
     }
 
@@ -757,7 +993,9 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                     let rep = ArxivExport.make(proj)
                     DispatchQueue.main.async { [self] in
                         spinner.stopAnimation(nil)
-                        status.stringValue = rep.zip == nil ? "No arXiv upload" : "Made " + (rep.zip?.lastPathComponent ?? "")
+                        note(rep.zip == nil ? "Couldn't make the arXiv upload" : "Made the arXiv upload " + (rep.zip?.path ?? ""), level: rep.zip == nil ? .error : .info)
+                        for e in rep.errors { bottom.note("arXiv: " + e, level: .error) }
+                        for w in rep.warnings { bottom.note("arXiv: " + w, level: .warning) }
                         let a = NSAlert()
                         a.alertStyle = rep.errors.isEmpty ? .informational : .warning
                         a.messageText = rep.zip.map { (rep.errors.isEmpty ? "Ready for arXiv: " : "Made, with problems: ") + $0.lastPathComponent } ?? "Couldn't make the arXiv upload"
@@ -834,10 +1072,11 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
 
     @objc func typeset(_ sender: Any?) { save { [self] ok in if ok { runTypeset(show: true) } } }
 
-    private func runTypeset(show: Bool = false) {
+    private func runTypeset(show: Bool = false, then: (() -> Void)? = nil) {
         guard let proj = project, !typesetter.isRunning else { return }
         spinner.startAnimation(nil)
         status.stringValue = "Typesetting…"
+        let started = Date()
         typesetter.run(proj) { [self] pdfURL, found, failure in
             spinner.stopAnimation(nil)
             problems = found
@@ -845,12 +1084,23 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
             source.marks = marks(for: current)
             updateEdited()
             if let u = pdfURL { pdf.show(u); if show { showPDF() } }
-            let errors = found.filter { $0.level == .error }
+            let errors = found.filter { $0.level == .error }, warnings = found.filter { $0.level == .warning }.count
+            let secs = String(format: "%.1f s", Date().timeIntervalSince(started))
+            if let u = pdfURL {
+                let pages = PDFDocument(url: u)?.pageCount ?? 0
+                let with = [errors.isEmpty ? nil : "\(errors.count) error\(errors.count == 1 ? "" : "s")",
+                            warnings == 0 ? nil : "\(warnings) warning\(warnings == 1 ? "" : "s")"].compactMap { $0 }
+                bottom.note("Typeset \(u.lastPathComponent): \(pages) page\(pages == 1 ? "" : "s") in \(secs)"
+                            + (with.isEmpty ? "" : ", with " + with.joined(separator: " and ")))
+            }
             if !errors.isEmpty {
                 status.stringValue = errors.count == 1 ? "1 error" : "\(errors.count) errors"
-                bottom.show(problems: true)
-                if outer.isSubviewCollapsed(bottom) || bottom.frame.height < 60 { outer.setPosition(outer.bounds.height * 0.74, ofDividerAt: 0) }
-            } else if let failure { alert("LaTeX stopped", failure) }
+                showMessages()
+            } else if let failure {
+                bottom.note("LaTeX stopped: " + (failure.split(separator: "\n").last.map(String.init) ?? failure), level: .error)
+                alert("LaTeX stopped", failure)
+            }
+            then?()
         }
     }
 
@@ -875,9 +1125,47 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         pdf.reveal(file: proj.url(current), line: source.line(at: source.text.selectedRange().location))
     }
 
+    /// The Messages tab, opened when the panel is closed.
+    private func showMessages() {
+        bottom.show(tab: 1)
+        if outer.isSubviewCollapsed(bottom) || bottom.frame.height < 60 { outer.setPosition(outer.bounds.height * (1 - Self.layout.terminal), ofDividerAt: 0) }
+    }
+
+    @objc func showMessages(_ sender: Any?) { showMessages() }
+
+    /// A note in the header and in the Messages tab.
+    private func note(_ text: String, level: Problem.Level = .info) {
+        status.stringValue = text.count > 60 ? String(text.prefix(57)) + "…" : text
+        bottom.note(text, level: level)
+    }
+
+    /// "1,234 words · 7,890 characters", or the selection's of the document's.
+    private func updateCounts() {
+        func n(_ x: Int, _ one: String) -> String { x == 1 ? "1 " + one : x.formatted() + " " + one + "s" }
+        if let s = selected, s.chars > 0 {
+            words.stringValue = "\(s.words.formatted()) of \(n(counts.words, "word")) · \(s.chars.formatted()) of \(n(counts.chars, "character"))"
+        } else {
+            words.stringValue = project == nil ? "" : n(counts.words, "word") + " · " + n(counts.chars, "character")
+        }
+        words.toolTip = "Words and characters (with spaces) in the text, not counting maths, comments or LaTeX commands. Select text in either pane to count it."
+    }
+
+    /// Words and characters in a stretch of LaTeX source, about as the page counts them: without comments, commands
+    /// and maths.
+    static func counts(ofLatex s: String) -> (words: Int, chars: Int) {
+        var t = s.replacingOccurrences(of: #"(?<!\\)%[^\n]*"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\$\$[\s\S]*?\$\$|\$[^$]*\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)"#, with: " ", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\\(begin|end|label|ref|eqref|cite[a-z]*|includegraphics|input|include|usepackage|documentclass)\*?(\[[^\]]*\])?(\{[^}]*\})?"#, with: " ", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\\[A-Za-z@]+\*?"#, with: " ", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"[{}\[\]~\\]"#, with: " ", options: .regularExpression)
+        let words = t.components(separatedBy: .whitespacesAndNewlines).filter { $0.rangeOfCharacter(from: .alphanumerics) != nil }.count
+        let chars = t.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ").count
+        return (words, chars)
+    }
+
     @objc func toggleTerminal(_ sender: Any?) {
         let collapsed = outer.isSubviewCollapsed(bottom) || bottom.frame.height < 30
-        outer.setPosition(collapsed ? outer.bounds.height * 0.74 : outer.bounds.height, ofDividerAt: 0)
+        outer.setPosition(collapsed ? outer.bounds.height * (1 - Self.layout.terminal) : outer.bounds.height, ofDividerAt: 0)
         if collapsed { terminal.focus() }
     }
 
@@ -909,38 +1197,13 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         }
     }
 
-    @objc func setAuthor(_ sender: Any?) {
-        let a = NSAlert()
-        a.messageText = "Your name in comments and suggestions"
-        a.informativeText = "Tracked changes and comments carry an author id (\\added[id=…]) and a name, which LaTeX shows."
-        let name = NSTextField(frame: NSRect(x: 0, y: 30, width: 280, height: 22))
-        let id = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 22))
-        name.stringValue = Self.me["name"] ?? ""; id.stringValue = Self.me["id"] ?? ""
-        name.placeholderString = "Name"; id.placeholderString = "Id (initials)"
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 52))
-        box.addSubview(name); box.addSubview(id)
-        a.accessoryView = box
-        a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel")
-        a.beginSheetModal(for: window) { [self] r in
-            guard r == .alertFirstButtonReturn else { return }
-            let n = name.stringValue.trimmingCharacters(in: .whitespaces)
-            let i = id.stringValue.replacingOccurrences(of: #"[^A-Za-z0-9]"#, with: "", options: .regularExpression)
-            if !n.isEmpty { UserDefaults.standard.set(n, forKey: "authorName") }
-            if !i.isEmpty { UserDefaults.standard.set(i, forKey: "authorId") }
-            renderPage(keep: true)
-        }
-    }
-
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(save(_:)), #selector(typeset(_:)), #selector(revert(_:)), #selector(showInFinder(_:)),
              #selector(revealInPage(_:)), #selector(revealInPDF(_:)), #selector(toggleSuggesting(_:)),
              #selector(nameVersion(_:)), #selector(showVersionHistory(_:)), #selector(exportWord(_:)), #selector(importWord(_:)),
-             #selector(exportArxiv(_:)), #selector(switchTemplate(_:)), #selector(askAgent(_:)):
+             #selector(exportArxiv(_:)), #selector(switchTemplate(_:)), #selector(askAgent(_:)), #selector(insert(_:)), #selector(format(_:)):
             return project != nil
-        case #selector(toggleOutsideSuggestions(_:)):
-            item.state = Self.suggestsOutsideEdits ? .on : .off
-            return true
         case #selector(undoEdit(_:)): return pageHasFocus || window.firstResponder?.undoManager?.canUndo == true
         case #selector(redoEdit(_:)): return pageHasFocus || window.firstResponder?.undoManager?.canRedo == true
         default: return true
@@ -957,6 +1220,35 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
 
     // MARK: Tests (DOCNIMBLE_TEST)
 
+    /// DOCNIMBLE_TEST_SNAPSHOT=<dir>: the window (window.png, with the page drawn in) and the settings
+    /// (settings.png) as pictures, then quit. For looking at the layout without a screen recording permission.
+    func snapshotForTest(to dir: URL) {
+        func png(_ v: NSView, _ name: String, page: NSImage? = nil, at: NSRect = .zero) {
+            guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            let img = NSImage(size: v.bounds.size)
+            img.addRepresentation(rep)
+            if let page {
+                img.lockFocus(); page.draw(in: at); img.unlockFocus()
+            }
+            if let t = img.tiffRepresentation, let b = NSBitmapImageRep(data: t), let d = b.representation(using: .png, properties: [:]) {
+                try? d.write(to: dir.appendingPathComponent(name))
+            }
+        }
+        guard let content = window.contentView else { return }
+        let target = page.isHidden || project == nil ? nil : page.web
+        let finish = { (shot: NSImage?) in
+            let at = target.map { $0.convert($0.bounds, to: content) } ?? .zero
+            png(content, "window.png", page: shot, at: at)
+            SettingsWindow.show()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if let s = SettingsWindow.shared?.window.contentView { png(s, "settings.png") }
+                _exit(0)
+            }
+        }
+        if let target { target.takeSnapshot(with: nil) { img, _ in finish(img) } } else { finish(nil) }
+    }
+
     /// DOCNIMBLE_TEST=<results.json> DOCNIMBLE_TEST_SCRIPT=<script.js>: run the script in the page once the
     /// document is drawn (an async function body; it returns {save, ...}), save when it asks, write the results and
     /// the project's files, and quit.
@@ -966,6 +1258,9 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
               let script = try? String(contentsOfFile: scriptPath, encoding: .utf8) else { return }
         // DOCNIMBLE_TEST_VERSIONS: name a version before the script and one after, compare them, restore the first
         let versions = env["DOCNIMBLE_TEST_VERSIONS"] != nil
+        // DOCNIMBLE_TEST_TOOLS=<dir>: the header's counts, the messages after typesetting, an Office font installed (to
+        // DOCNIMBLE_TEST_FONTS_DIR), and the redline of the script's edits saved in <dir> as a PDF, a .docx and a .tex
+        let tools = env["DOCNIMBLE_TEST_TOOLS"]
         // DOCNIMBLE_TEST_TEMPLATES=<dir>: every template's files, and the project switched to each journal's, written out
         if let dir = env["DOCNIMBLE_TEST_TEMPLATES"], let proj = project {
             let out = URL(fileURLWithPath: dir)
@@ -983,13 +1278,15 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
             testAsked = { [weak self] msg in self?.testAskedMessage = msg }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
-            if versions, let proj = project { _ = try? VersionStore(root: proj.root).create(name: "Before", author: "Test", main: proj.main, files: snapshot(proj)) }
+            if versions || tools != nil, let proj = project { _ = try? VersionStore(root: proj.root).create(name: "Before", author: "Test", main: proj.main, files: snapshot(proj)) }
             page.web.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [self] result in
                 var report: [String: Any] = [:]
                 switch result {
                 case .success(let v): report["script"] = v
                 case .failure(let e): report["error"] = "\(e)"
                 }
+                // the header's counts as the script left the page (with its selection)
+                if tools != nil { report["header"] = words.stringValue }
                 var finish: () -> Void = {}
                 finish = { [self] in
                     // DOCNIMBLE_TEST_TYPESET: typeset too, and report the PDF and the problems
@@ -1050,6 +1347,106 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                             let rep = ArxivExport.make(proj)
                             report["arxiv"] = ["zip": rep.zip?.path ?? "", "files": rep.files, "errors": rep.errors, "warnings": rep.warnings, "builds": rep.builds]
                             finish()
+                        }
+                        return
+                    }
+                    // DOCNIMBLE_TEST_TOOLS: shortcuts as the keyboard sends them, in the source on words, then on the page
+                    if tools != nil, report["keys"] == nil {
+                        var keys: [String: Any] = [:]
+                        report["keys"] = keys
+                        func key(_ c: String, _ code: UInt16, _ f: NSEvent.ModifierFlags) {
+                            if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: f, timestamp: 0, windowNumber: window.windowNumber,
+                                                        context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code) { NSApp.sendEvent(e) }
+                        }
+                        func selectWord(_ w: String) {
+                            window.makeFirstResponder(source.text)
+                            source.text.setSelectedRange((source.string as NSString).range(of: w))
+                        }
+                        selectWord("estimator"); key("b", 11, .command)
+                        keys["bold"] = source.string.contains("\\textbf{estimator}")
+                        key("b", 11, .command)
+                        keys["boldOff"] = !source.string.contains("\\textbf{estimator}") && source.string.contains("simple} estimator")
+                        selectWord("behaves"); key("i", 34, .command)
+                        keys["italic"] = source.string.contains("\\textit{behaves}")
+                        selectWord("The draws are independent."); key("*", 28, [.command, .shift])
+                        keys["list"] = source.string.contains("\\begin{itemize}\n  \\item The draws are independent.\n\\end{itemize}")
+                        selectWord("variance is"); key(",", 43, .command)
+                        keys["subscript"] = source.string.contains("\\textsubscript{variance is}")
+                        keys["settingsNotOpened"] = SettingsWindow.shared?.window.isVisible != true
+                        renderPage(keep: false)
+                        let pick = "(t, caret) => { const w = document.createTreeWalker(document.getElementById('page'), NodeFilter.SHOW_TEXT); for (let n = w.nextNode(); n; n = w.nextNode()) { const i = n.data.indexOf(t); if (i >= 0) { const r = document.createRange(); r.setStart(n, i); r.setEnd(n, caret ? i : i + t.length); getSelection().removeAllRanges(); getSelection().addRange(r); document.getElementById('page').focus(); return true; } } return false; }"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                            window.makeFirstResponder(page.web)
+                            page.call("(\(pick))('distribution', false)") { [self] _ in
+                                key("i", 34, .command)
+                                page.call("window.__keys = []; document.addEventListener('keydown', e => window.__keys.push(e.key + '/' + e.code), true); (\(pick))('Some', true)") { [self] _ in
+                                    key("&", 26, [.command, .shift])
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+                                        page.call("[!!Array.from(document.querySelectorAll('#page i, #page em')).find(e => e.textContent === 'distribution'), Array.from(document.querySelectorAll('#page ol li')).some(l => l.textContent.startsWith('Some')), window.__keys.join(' ')]") { v in
+                                            let r = (v as? [Any] ?? []).compactMap { $0 as? Bool }
+                                            keys["pageKeysSeen"] = (v as? [Any])?.last ?? ""
+                                            keys["pageItalic"] = r.first ?? false
+                                            keys["pageNumbered"] = r.count > 1 ? r[1] : false
+                                            report["keys"] = keys
+                                            self.save { _ in finish() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return
+                    }
+                    if let dir = tools.map({ URL(fileURLWithPath: $0) }), report["tools"] == nil, let proj = project {
+                        report["tools"] = [:]
+                        var t: [String: Any] = ["label": words.stringValue, "words": counts.words, "chars": counts.chars,
+                                                "font": Fonts.main(of: proj.buffers[proj.main]?.text ?? "") ?? ""]
+                        let c = Self.counts(ofLatex: "Some \\emph{chosen} words and $x^2$ here. % not these\n")
+                        t["sourceCounts"] = [c.words, c.chars]
+                        t["officeHasAptos"] = Fonts.office()["Aptos"] != nil
+                        t["installedAptos"] = (try? Fonts.install("Aptos")) ?? -1
+                        // ⌘A in the source: the whole page selected on the right
+                        window.makeFirstResponder(source.text)
+                        source.text.selectAll(nil)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [self] in
+                            page.call("getSelection().toString().includes('A Short Note')") { v in t["sourceSelectAllOnPage"] = v ?? NSNull() }
+                            window.makeFirstResponder(page.web)
+                            // a selection on the page selects its LaTeX in the source: a word's paragraph, then all of it for ⌘A
+                            page.call("(() => { const w = document.createTreeWalker(document.getElementById('page'), NodeFilter.SHOW_TEXT); for (let n = w.nextNode(); n; n = w.nextNode()) { const i = n.data.indexOf('independent draws'); if (i >= 0) { const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 17); getSelection().removeAllRanges(); getSelection().addRange(r); return 1; } } })()") { [self] _ in
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+                                    let sel = (source.string as NSString).substring(with: source.text.selectedRange())
+                                    t["sourceFromPageWord"] = sel.hasPrefix("Let $X_1") && sel.hasSuffix("\\eqref{eq:var}.")
+                                    page.call("DN.selectAll()") { [self] _ in
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+                                            t["sourceFromPageAll"] = source.text.selectedRange().length == (source.string as NSString).length
+                                        }
+                                    }
+                                }
+                            }
+                            runTypeset { [self] in
+                                t["messages"] = bottom.notes.map(\.message)
+                                _ = try? VersionStore(root: proj.root).create(name: "After", author: "Test", main: proj.main, files: snapshot(proj))
+                                showVersionHistory(nil)
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+                                    guard let h = history else { report["tools"] = ["error": "no history window"]; finish(); return }
+                                    h.select([1, 2])
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                        let pdf = dir.appendingPathComponent("redline.pdf"), docx = dir.appendingPathComponent("redline.docx")
+                                        h.savePagePDF(to: pdf) { ok in
+                                            t["pdfPages"] = ok ? PDFDocument(url: pdf)?.pageCount ?? 0 : -1
+                                            h.saveWord(to: docx) { err in
+                                                let xml = (try? WordFile.parts(of: docx))?["word/document.xml"] ?? ""
+                                                t["docx"] = ["error": err ?? "", "ins": xml.components(separatedBy: "<w:ins ").count - 1, "del": xml.components(separatedBy: "<w:del ").count - 1]
+                                                h.latexdiff(typeset: false) { tex in
+                                                    let text = tex.flatMap { Project.read($0) } ?? ""
+                                                    t["latexdiff"] = ["DIFadd": text.components(separatedBy: "\\DIFadd{").count - 1, "DIFdel": text.components(separatedBy: "\\DIFdel{").count - 1]
+                                                    report["tools"] = t
+                                                    finish()
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         return
                     }

@@ -1,11 +1,14 @@
 import AppKit
 
-/// Under the panes: the terminal, the problems of the last typesetting run, and git.
+/// Under the panes: the terminal, the messages (the last typesetting run's errors and warnings, and the app's notes),
+/// and git.
 final class BottomPanel: NSView {
     let terminal = TerminalPanel()
-    let problems = ProblemsView()
+    let messages = MessagesView()
     let git = GitPanel()
-    private let tabs = NSSegmentedControl(labels: ["Terminal", "Problems", "Git"], trackingMode: .selectOne, target: nil, action: nil)
+    private let tabs = NSSegmentedControl(labels: ["Terminal", "Messages", "Git"], trackingMode: .selectOne, target: nil, action: nil)
+    private var typesetting: [Problem] = []
+    private(set) var notes: [Problem] = []
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -19,43 +22,58 @@ final class BottomPanel: NSView {
         tabs.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([tabs.leadingAnchor.constraint(equalTo: terminal.header.leadingAnchor, constant: 8),
                                      tabs.centerYAnchor.constraint(equalTo: terminal.header.centerYAnchor)])
-        for v in [terminal, problems, git] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        for v in [terminal, messages, git] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
         NSLayoutConstraint.activate([
             terminal.leadingAnchor.constraint(equalTo: leadingAnchor), terminal.trailingAnchor.constraint(equalTo: trailingAnchor),
             terminal.topAnchor.constraint(equalTo: topAnchor), terminal.bottomAnchor.constraint(equalTo: bottomAnchor),
-            problems.leadingAnchor.constraint(equalTo: leadingAnchor), problems.trailingAnchor.constraint(equalTo: trailingAnchor),
-            problems.topAnchor.constraint(equalTo: terminal.header.bottomAnchor), problems.bottomAnchor.constraint(equalTo: bottomAnchor),
+            messages.leadingAnchor.constraint(equalTo: leadingAnchor), messages.trailingAnchor.constraint(equalTo: trailingAnchor),
+            messages.topAnchor.constraint(equalTo: terminal.header.bottomAnchor), messages.bottomAnchor.constraint(equalTo: bottomAnchor),
             git.leadingAnchor.constraint(equalTo: leadingAnchor), git.trailingAnchor.constraint(equalTo: trailingAnchor),
             git.topAnchor.constraint(equalTo: terminal.header.bottomAnchor), git.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        problems.isHidden = true
+        messages.isHidden = true
         git.isHidden = true
     }
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func switched() { show(tab: tabs.selectedSegment) }
 
-    func show(problems p: Bool) { show(tab: p ? 1 : 0) }
-
-    /// 0 the terminal, 1 the problems, 2 git.
+    /// 0 the terminal, 1 the messages, 2 git.
     func show(tab: Int) {
         tabs.selectedSegment = tab
-        problems.isHidden = tab != 1
+        messages.isHidden = tab != 1
         git.isHidden = tab != 2
         terminal.setTerminalHidden(tab != 0)
         if tab == 2 { git.refresh() }
     }
 
+    /// The errors and warnings of the last typesetting run (they replace the run before's).
     func setProblems(_ list: [Problem]) {
-        problems.set(list)
-        let errors = list.filter { $0.level == .error }.count, warnings = list.count - errors
-        tabs.setLabel(list.isEmpty ? "Problems" : "Problems (\(errors > 0 ? "\(errors) error\(errors == 1 ? "" : "s")" : "\(warnings)"))", forSegment: 1)
+        typesetting = list
+        update()
+    }
+
+    /// A note from the app, newest first under the typesetting run's problems.
+    func note(_ text: String, level: Problem.Level = .info, file: String? = nil, line: Int? = nil) {
+        notes.insert(Problem(level: level, file: file, line: line, message: text, when: Date()), at: 0)
+        if notes.count > 300 { notes.removeLast(notes.count - 300) }
+        update()
+    }
+
+    func clearNotes() { notes = []; update() }
+
+    private func update() {
+        messages.set(typesetting, notes: notes)
+        let all = typesetting + notes
+        let errors = all.filter { $0.level == .error }.count, warnings = all.filter { $0.level == .warning || $0.level == .badbox }.count
+        tabs.setLabel(errors > 0 ? "Messages (\(errors) error\(errors == 1 ? "" : "s"))" : warnings > 0 ? "Messages (\(warnings))" : "Messages", forSegment: 1)
         tabs.sizeToFit()
     }
 }
 
-/// The problems of the last typesetting run; clicking one shows its line.
-final class ProblemsView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+/// The messages: the last typesetting run's errors, warnings and overfull boxes, then the app's notes; clicking one
+/// with a place shows its line.
+final class MessagesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let table = NSTableView()
     private var items: [Problem] = []
     var onSelect: ((Problem) -> Void)?
@@ -81,22 +99,25 @@ final class ProblemsView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func set(_ p: [Problem]) {
-        let order: [Problem.Level: Int] = [.error: 0, .warning: 1, .badbox: 2]
-        items = p.sorted { (order[$0.level] ?? 3) < (order[$1.level] ?? 3) }
+    func set(_ p: [Problem], notes: [Problem]) {
+        let order: [Problem.Level: Int] = [.error: 0, .warning: 1, .badbox: 2, .info: 3]
+        items = p.sorted { (order[$0.level] ?? 3) < (order[$1.level] ?? 3) } + notes
         table.reloadData()
     }
+
+    private static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
 
     func numberOfRows(in t: NSTableView) -> Int { max(items.count, 1) }
 
     func tableView(_ t: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
         let v = NSTableCellView()
         let (sym, tint, text, place): (String, NSColor, String, String) = items.isEmpty
-            ? ("checkmark.circle", .systemGreen, "No problems in the last typesetting run.", "")
+            ? ("checkmark.circle", .systemGreen, "No messages.", "")
             : { let p = items[row]
-                return (p.level == .error ? "xmark.octagon" : p.level == .warning ? "exclamationmark.triangle" : "rectangle.compress.vertical",
-                        p.level == .error ? .systemRed : p.level == .warning ? .systemOrange : .secondaryLabelColor, p.message,
-                        [p.file, p.line.map { "line \($0)" }].compactMap { $0 }.joined(separator: ", ")) }()
+                let sym = ["error": "xmark.octagon", "warning": "exclamationmark.triangle", "badbox": "rectangle.compress.vertical"][p.level.rawValue] ?? "info.circle"
+                let tint: NSColor = p.level == .error ? .systemRed : p.level == .warning ? .systemOrange : p.level == .info ? Theme.accent : .secondaryLabelColor
+                return (sym, tint, p.message,
+                        ([p.file, p.line.map { "line \($0)" }] + [p.when.map { Self.clock.string(from: $0) }]).compactMap { $0 }.joined(separator: ", ")) }()
         let i = NSImageView(image: NSImage(systemSymbolName: sym, accessibilityDescription: nil) ?? NSImage()); i.contentTintColor = tint
         let l = NSTextField(labelWithString: text); l.font = Theme.font(12); l.lineBreakMode = .byTruncatingTail
         let w = NSTextField(labelWithString: place); w.font = Theme.mono(10.5); w.textColor = .secondaryLabelColor

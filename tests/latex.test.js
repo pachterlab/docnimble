@@ -270,3 +270,26 @@ test('beamer frames show their titles', () => {
     assert.equal(p.root.querySelector('.dn-frame-title').textContent, 'Results');
     assert.equal(p.save(), tex);
 });
+
+test('a theorem and a proof put on the page are declared in the preamble', () => {
+    const p = page('\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\nText.\n\\end{document}');
+    for (const tex of ['\\begin{theorem}\nStatement.\n\\end{theorem}', '\\begin{proof}\nProof.\n\\end{proof}']) {
+        for (const el of L.renderFragment(tex, p.root)) p.root.appendChild(el);
+    }
+    const out = p.save();
+    assert.ok(out.includes('\\usepackage{amsmath}\n\\usepackage{amsthm}\n\\newtheorem{theorem}{Theorem}\n'), out);
+    assert.ok(!out.includes('newtheorem{proof}'), out);
+    // declared already, or by the class: nothing added
+    const q = page('\\documentclass{article}\n\\usepackage{amsthm}\n\\newtheorem{theorem}{Theorem}[section]\n\\begin{document}\nText.\n\\end{document}');
+    for (const el of L.renderFragment('\\begin{theorem}\nA.\n\\end{theorem}', q.root)) q.root.appendChild(el);
+    assert.equal(q.save().match(/newtheorem/g).length, 1);
+    const r = page('\\documentclass{llncs}\n\\begin{document}\nText.\n\\end{document}');
+    for (const el of L.renderFragment('\\begin{lemma}\nA.\n\\end{lemma}', r.root)) r.root.appendChild(el);
+    assert.ok(!/amsthm|newtheorem/.test(r.save()));
+});
+
+test('a horizontal line is drawn as a line and kept as written', () => {
+    const p = page('\\begin{document}\nA.\n\n\\hrule\n\nB.\n\\end{document}');
+    assert.ok(p.root.querySelector('.dn-hrule'));
+    assert.equal(p.save(), '\\begin{document}\nA.\n\n\\hrule\n\nB.\n\\end{document}');
+});

@@ -165,3 +165,11 @@ test('suggestions and comments on the page go to Word as tracked changes and com
     assert.ok(xml.includes('<w:commentRangeStart w:id="0"/>'));
     assert.ok(parts['word/comments.xml'].includes('Check'));
 });
+
+test('the document\'s font goes to Word', () => {
+    const s = setup();
+    const styles = D.write(s.page, { katex, font: 'Aptos' }).parts['word/styles.xml'];
+    assert.ok(styles.includes('w:ascii="Aptos"'));
+    assert.ok(!styles.includes('Times New Roman'));
+    assert.ok(D.write(s.page, { katex }).parts['word/styles.xml'].includes('w:ascii="Times New Roman"'));
+});

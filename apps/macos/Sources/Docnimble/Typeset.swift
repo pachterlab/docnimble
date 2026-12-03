@@ -1,13 +1,15 @@
 import AppKit
 import PDFKit
 
-/// A LaTeX error or warning, at a line of one of the project's files.
+/// A message for the Messages tab: a LaTeX error or warning at a line of one of the project's files, or a note from
+/// the app (typeset, exported, the agent's edits).
 struct Problem {
-    enum Level: String { case error, warning, badbox }
+    enum Level: String { case error, warning, badbox, info }
     let level: Level
     let file: String?          // project path, nil when the log doesn't say
     let line: Int?
     let message: String
+    var when: Date? = nil
 }
 
 /// Typeset the document with latexmk (TeX Live or MacTeX).

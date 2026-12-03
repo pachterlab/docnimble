@@ -331,7 +331,33 @@ function compare(aRoot, bRoot) {
     return { changes, added: tally.added, deleted: tally.deleted };
 }
 
-const api = { compare, diff, tokens, units };
+/** A marked page (a copy of compare's bRoot) with its marks as suggestions by `author` (.dn-added, .dn-deleted), the
+ *  way docx.js writes Word's tracked changes. Changes the page in place. */
+function asSuggestions(rootEl, author) {
+    const d = rootEl.ownerDocument;
+    const span = cls => { const s = d.createElement('span'); s.className = cls; s.dataset.author = author; return s; };
+    for (const e of rootEl.querySelectorAll('ins.rl-ins, del.rl-del')) {
+        const s = span(e.tagName === 'INS' ? 'dn-added' : 'dn-deleted');
+        s.append(...e.childNodes);
+        e.replaceWith(s);
+    }
+    // a whole block added or taken out: its text, inside it (or inside each paragraph of a list or a quote)
+    for (const e of rootEl.querySelectorAll('.rl-ins-block, .rl-del-block')) {
+        const cls = e.classList.contains('rl-ins-block') ? 'dn-added' : 'dn-deleted';
+        const texts = /^(P|LI|H[1-6])$/.test(e.tagName) ? [e] : Array.from(e.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6'));
+        for (const t of texts) {
+            if (t.querySelector('.dn-added, .dn-deleted')) continue;
+            const s = span(cls);
+            s.append(...Array.from(t.childNodes).filter(n => !(n.nodeType === 1 && /^(UL|OL)$/.test(n.tagName))));
+            t.prepend(s);
+        }
+        e.classList.remove('rl-ins-block', 'rl-del-block');
+    }
+    for (const e of rootEl.querySelectorAll('.rl-focus')) e.classList.remove('rl-focus');
+    return rootEl;
+}
+
+const api = { compare, diff, tokens, units, asSuggestions };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 root.DNRedline = api;
 })(typeof window !== 'undefined' ? window : globalThis);

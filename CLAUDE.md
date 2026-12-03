@@ -31,7 +31,13 @@
 - Offsets the two panes exchange are UTF-16 code units into the file: JavaScript string indices and NSString
   locations, the same unit.
 - Tests: `cd tests && npm test` (jsdom), `tests/run_webkit.sh`, `tests/run_webkit.sh features` and
-  `tests/run_webkit.sh versions|agent|word|arxiv|ask|templates` (the built app, real WebKit; the hooks are the
+  `tests/run_webkit.sh versions|agent|word|arxiv|ask|templates|tools` (the built app, real WebKit; the hooks are the
   `DOCNIMBLE_TEST_*` variables in `DocumentController.runTestIfAsked`). `DOCNIMBLE_TEST_TYPESET=1` with the test hook typesets too and reports the problems found. Build with
   `apps/macos/build_app.sh` (`DOCNIMBLE_ARCHS=arm64` for a quick one-architecture build).
+- The panes' sizes (the terminal's share of the height, the sidebar's width, the source's share) are kept in
+  UserDefaults (`layout.*`) by `splitViewDidResizeSubviews`, not by NSSplitView's autosave, which doesn't reliably
+  come back; `place` sets them once the window is shown, trying again until the split views take them. `DOCNIMBLE_TEST_SNAPSHOT=<dir>` writes the window and
+  the settings as pictures, for looking at the layout.
+- The document's font is `\setmainfont` (fontspec, so LuaLaTeX): `Fonts.swift` edits the preamble, lists the Mac's
+  fonts and Office's, and installs an Office font in ~/Library/Fonts (`DOCNIMBLE_TEST_FONTS_DIR` in tests).
 - Match the house style of Fignimble and Manimble: comments say what and why, in plain sentences.

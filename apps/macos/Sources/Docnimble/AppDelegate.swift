@@ -9,21 +9,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.mainMenu = makeMenu()
         NSApp.activate(ignoringOtherApps: true)
-        // a file named on the command line, else the last one, else ask
+        // a file named on the command line, else an empty window (File ▸ Open Recent has the last ones)
         DispatchQueue.main.async { [self] in
             if opened { return }
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
             if let path = args.first {
                 open(URL(fileURLWithPath: (path as NSString).expandingTildeInPath), from: nil)
-            } else if let last = UserDefaults.standard.string(forKey: "lastFile"), FileManager.default.fileExists(atPath: last) {
-                open(URL(fileURLWithPath: last), from: nil)
             } else {
-                let c = makeController()
-                c.showWindow()
-                c.showWelcome()
+                makeController().showWindow()
             }
         }
         Updates.checkInBackground()
+        if let dir = ProcessInfo.processInfo.environment["DOCNIMBLE_TEST_SNAPSHOT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in controllers.first?.snapshotForTest(to: URL(fileURLWithPath: dir)) }
+        }
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
@@ -92,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openRecent(_ item: NSMenuItem) { if let u = item.representedObject as? URL { open(u, from: nil) } }
     @objc func clearRecent(_ sender: Any?) { NSDocumentController.shared.clearRecentDocuments(nil) }
     @MainActor @objc func checkForUpdates(_ sender: Any?) { Updates.check(userInitiated: true) }
+    @objc func showSettings(_ sender: Any?) { SettingsWindow.show() }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === recent else { return }
@@ -132,8 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("About Docnimble", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             item("Check for Updates…", #selector(checkForUpdates(_:))),
             .separator(),
-            item("Your Name in Comments…", #selector(DocumentController.setAuthor(_:))),
-            item("Show Outside Edits as Suggestions", #selector(DocumentController.toggleOutsideSuggestions(_:))),
+            item("Settings…", #selector(showSettings(_:)), ","),
             .separator(),
             item("Hide Docnimble", #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -181,12 +180,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Spelling and Grammar", #selector(NSText.showGuessPanel(_:)), ":"),
             item("Check Document Now", #selector(NSText.checkSpelling(_:)), ";"),
         ])
+        func insert(_ title: String, _ kind: String, _ key: String = "", _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let i = item(title, #selector(DocumentController.insert(_:)), key, mods)
+            i.representedObject = kind
+            return i
+        }
+        func format(_ title: String, _ cmd: String, _ key: String = "", _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let i = item(title, #selector(DocumentController.format(_:)), key, mods)
+            i.representedObject = cmd
+            return i
+        }
+        // the selection on the page, or as LaTeX in the source (⌘B: \textbf{…}, and again to take it off)
+        menu("Format", [
+            format("Bold", "bold", "b"),
+            format("Italic", "italic", "i"),
+            format("Underline", "underline", "u"),
+            format("Strikethrough", "strikeThrough", "x", [.command, .shift]),
+            format("Superscript", "superscript", "."),
+            format("Subscript (⌘,)", "subscript"),      // ⌘, is Settings in the menus; the panes take it first
+            format("Monospace", "mono"),
+            .separator(),
+            format("Bulleted List", "insertUnorderedList", "8", [.command, .shift]),
+            format("Numbered List", "insertOrderedList", "7", [.command, .shift]),
+            .separator(),
+            format("Clear Formatting", "removeFormat"),
+        ])
+        // as in Google Docs: what can go in the document, at the caret on the page
+        menu("Insert", [
+            insert("Picture (Figure)…", "figure"),
+            insert("Table…", "table"),
+            insert("Equation", "equation", "m", [.command, .shift]),
+            insert("Inline Maths", "math", "m"),
+            .separator(),
+            insert("Footnote", "footnote", "f", [.command, .option]),
+            insert("Citation…", "cite"),
+            insert("Cross-Reference…", "ref"),
+            insert("Link…", "link", "k"),
+            insert("Comment", "comment", "m", [.command, .option]),
+            .separator(),
+            insert("Quotation", "quote"),
+            insert("Code Block", "code"),
+            insert("Theorem", "theorem"),
+            insert("Lemma", "lemma"),
+            insert("Definition", "definition"),
+            insert("Proof", "proof"),
+            .separator(),
+            insert("Special Characters…", "chars"),
+            insert("Today's Date", "date"),
+            insert("Horizontal Line", "hrule"),
+            insert("Page Break", "pagebreak"),
+            insert("Table of Contents", "toc"),
+        ])
         menu("View", [
             item("Show Source Location on the Page", #selector(DocumentController.revealInPage(_:)), "j"),
             item("Show Source Location in the PDF", #selector(DocumentController.revealInPDF(_:)), "j", [.command, .option]),
             .separator(),
             item("Toggle Sidebar", #selector(DocumentController.toggleSidebar(_:)), "s", [.command, .control]),
             item("Toggle Terminal", #selector(DocumentController.toggleTerminal(_:)), "`", [.control]),
+            item("Show Messages", #selector(DocumentController.showMessages(_:)), "m", [.command, .control]),
             .separator(),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])

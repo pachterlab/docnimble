@@ -8,6 +8,8 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     var onEdit: (() -> Void)?
     /// The caret moved: its offset in the file (UTF-16, the page's offsets too).
     var onCaret: ((Int) -> Void)?
+    /// The selected text (nil when nothing is selected), to count its words.
+    var onSelection: ((String?) -> Void)?
     private var settingText = false
     private var caretWork: DispatchWorkItem?
     /// Each file keeps its own undo history while the pane shows another.
@@ -56,6 +58,44 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     var string: String { text.string }
+
+    /// Wrap the selection in `before`…`after` (the placeholder when nothing is selected), or take the wrapping off
+    /// when it is already around it: one edit, undone with ⌘Z. What was wrapped stays selected.
+    func wrap(_ before: String, _ after: String, placeholder: String = "") {
+        let ns = text.string as NSString, r = text.selectedRange()
+        let b = (before as NSString).length, a = (after as NSString).length
+        let sel = ns.substring(with: r)
+        // \textbf{x} with x selected, or with all of it selected: back to x
+        if r.location >= b, NSMaxRange(r) + a <= ns.length,
+           ns.substring(with: NSRange(location: r.location - b, length: b)) == before, ns.substring(with: NSRange(location: NSMaxRange(r), length: a)) == after {
+            replace(NSRange(location: r.location - b, length: r.length + b + a), with: sel, select: (r.location - b, r.length)); return
+        }
+        if r.length >= b + a, sel.hasPrefix(before), sel.hasSuffix(after) {
+            let inner = ns.substring(with: NSRange(location: r.location + b, length: r.length - b - a))
+            replace(r, with: inner, select: (r.location, (inner as NSString).length)); return
+        }
+        let inner = r.length > 0 ? sel : placeholder
+        replace(r, with: before + inner + after, select: (r.location + b, (inner as NSString).length))
+    }
+
+    /// The selection as an environment on lines of its own (`item`: put before each of its lines, as \item).
+    func environment(_ env: String, placeholder: String, item: String = "") {
+        let ns = text.string as NSString, r = text.selectedRange()
+        let sel = r.length > 0 ? ns.substring(with: r) : placeholder
+        let body = item.isEmpty ? sel : sel.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { "  " + item + $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
+        let lead = r.location > 0 && ns.character(at: r.location - 1) != 10 ? "\n" : ""
+        let open = lead + "\\begin{\(env)}\n"
+        replace(r, with: open + body + "\n\\end{\(env)}", select: (r.location + (open as NSString).length, (body as NSString).length))
+    }
+
+    /// Text at the caret (replacing the selection), with the caret after it.
+    func insert(_ s: String) { replace(text.selectedRange(), with: s, select: (text.selectedRange().location + (s as NSString).length, 0)) }
+
+    private func replace(_ r: NSRange, with s: String, select: (Int, Int)) {
+        text.insertText(s, replacementRange: r)
+        text.setSelectedRange(NSRange(location: select.0, length: select.1))
+    }
 
     /// Show another file (its own undo history comes with it).
     func show(_ p: String, text s: String) {
@@ -162,6 +202,15 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
         text.setSelectedRange(NSRange(location: r.location, length: 0))
     }
 
+    /// Select a stretch (shown while the page has the focus) and scroll to where it starts.
+    func select(_ range: NSRange) {
+        let n = (text.string as NSString).length
+        guard range.location <= n else { return }
+        let r = NSRange(location: range.location, length: min(range.length, n - range.location))
+        text.setSelectedRange(r)
+        text.scrollRangeToVisible(NSRange(location: r.location, length: 0))
+    }
+
     func focus() { window?.makeFirstResponder(text) }
 
     // MARK: NSTextViewDelegate
@@ -173,6 +222,8 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
 
     func textViewDidChangeSelection(_ n: Notification) {
         guard !settingText, window?.firstResponder === text else { return }
+        let r = text.selectedRange()
+        onSelection?(r.length > 0 ? (text.string as NSString).substring(with: r) : nil)
         caretWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
