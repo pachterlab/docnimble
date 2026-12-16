@@ -122,6 +122,19 @@ final class Project {
     var texFiles: [String: String] { buffers.filter { $0.key.hasSuffix(".tex") && $0.key != main }.mapValues(\.text) }
     var bibFiles: [String: String] { buffers.filter { $0.key.hasSuffix(".bib") }.mapValues(\.text) }
 
+    /// The project's own class and style files (.cls, .sty) by name ("zHenriquesLab-StyleBioRxiv"): the page reads
+    /// them for the look of the PDF (format.js). The one nearest the top of the folder wins.
+    var styleFiles: [String: String] {
+        var out: [String: String] = [:]
+        let found = files.filter { ["cls", "sty"].contains(($0 as NSString).pathExtension.lowercased()) }
+            .sorted { $0.split(separator: "/").count < $1.split(separator: "/").count }
+        for f in found {
+            let name = ((f as NSString).lastPathComponent as NSString).deletingPathExtension
+            if out[name] == nil, let b = buffer(f) { out[name] = b.text }
+        }
+        return out
+    }
+
     /// Put text in a file's buffer (a new file's too: it is written on the next save).
     func set(_ path: String, text: String) {
         if let b = buffers[path] { b.text = text; return }

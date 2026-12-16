@@ -74,9 +74,16 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         source.onEdit = { [weak self] in self?.sourceEdited() }
         source.onCaret = { [weak self] at in guard let self else { return }; self.page.reveal(at, file: self.current) }
         page.onEdited = { [weak self] files in self?.pageEdited(files) }
-        page.onReveal = { [weak self] file, from, to in
+        page.onReveal = { [weak self] file, from, to, at in
             guard let self else { return }
-            self.showSource(file.isEmpty ? (self.project?.main ?? "") : file, range: NSRange(location: from, length: max(0, to - from)))
+            let path = file.isEmpty ? (self.project?.main ?? "") : file
+            // the row of the source the click was in, when it is found there; else the whole block
+            if at >= from && at <= to {
+                self.showSource(path, range: nil)
+                self.source.revealRow(at: at)
+            } else {
+                self.showSource(path, range: NSRange(location: from, length: max(0, to - from)))
+            }
         }
         page.onOutline = { [weak self] items, n, chars in
             self?.sidebar.setOutline(items)
@@ -132,13 +139,17 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         }
 
         let save = NSButton(title: "Save", target: self, action: #selector(save(_:)))
-        let typeset = NSButton(title: "Typeset PDF", target: self, action: #selector(typeset(_:)))
+        // the page looks like the PDF, so the header saves one rather than showing it; the typeset PDF is a View
+        // menu item away (⌘T), for a last look or a LaTeX error
+        let typeset = NSButton(title: "Save PDF…", target: self, action: #selector(exportPDF(_:)))
         for b in [save, typeset] { b.bezelStyle = .inline; b.controlSize = .small; b.font = Theme.font(11, .medium) }
         typeset.contentTintColor = Theme.accent
-        typeset.toolTip = "Typeset with latexmk and show the PDF (⌘T)"
+        typeset.toolTip = "Typeset with LaTeX and save the PDF where you choose (⇧⌘P)"
         save.toolTip = "Write the edits to the .tex files (⌘S)"
         view.target = self; view.action = #selector(switchView)
         view.selectedSegment = 0; view.controlSize = .small; view.font = Theme.font(11)
+        // only while the typeset PDF is shown: the way back to the page
+        view.isHidden = true
         for l in [status, words] {
             l.font = Theme.font(11); l.textColor = .secondaryLabelColor
             // they give way (truncated) before the buttons do, in a narrow pane
@@ -153,6 +164,11 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         view.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([view.leadingAnchor.constraint(equalTo: pageHeader.leadingAnchor, constant: 8),
                                      view.centerYAnchor.constraint(equalTo: pageHeader.centerYAnchor)])
+        // zoom: the page and the source each have their own (View ▸ Zoom In/Out/Actual Size act on the one in use)
+        for v in zoomControls(page: true).reversed() { pageHeader.items.insertArrangedSubview(v, at: 0) }
+        for v in zoomControls(page: false) { sourceHeader.items.addArrangedSubview(v) }
+        updateZoomLabels()
+        NotificationCenter.default.addObserver(forName: Highlighter.sizeChanged, object: nil, queue: .main) { [weak self] _ in self?.updateZoomLabels() }
         sourceHeader.items.addArrangedSubview(barButton("arrow.right.circle", "Show this place on the page (⌘J)", self, #selector(revealInPage(_:))))
         sourceHeader.items.addArrangedSubview(barButton("doc.viewfinder", "Show this place in the PDF (⌥⌘J)", self, #selector(revealInPDF(_:))))
 
@@ -1072,7 +1088,41 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
 
     @objc func typeset(_ sender: Any?) { save { [self] ok in if ok { runTypeset(show: true) } } }
 
-    private func runTypeset(show: Bool = false, then: (() -> Void)? = nil) {
+    /// File ▸ Export as PDF: typeset, and save a copy of the PDF where it is asked for (beside the document by default).
+    @objc func exportPDF(_ sender: Any?) {
+        guard let proj = project else { return }
+        let built = proj.mainURL.deletingPathExtension().appendingPathExtension("pdf")
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = built.lastPathComponent
+        panel.directoryURL = proj.root
+        panel.message = "LaTeX typesets the document, and the PDF is saved here."
+        panel.beginSheetModal(for: window) { [self] r in
+            guard r == .OK, let url = panel.url else { return }
+            save { [self] ok in
+                guard ok else { return }
+                runTypeset { [self] pdfURL, failed in
+                    guard let made = pdfURL, !failed else {
+                        alert("The PDF wasn't saved", "LaTeX couldn't typeset the document. Its errors are under Messages.")
+                        return
+                    }
+                    do {
+                        if made.standardizedFileURL != url.standardizedFileURL {
+                            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                            try FileManager.default.copyItem(at: made, to: url)
+                        }
+                        bottom.note("Saved " + url.path)
+                        status.stringValue = "Saved " + url.lastPathComponent
+                    } catch {
+                        alert("The PDF wasn't saved", error.localizedDescription)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Typeset; `then` gets the PDF (nil when none was made) and whether LaTeX found errors or stopped.
+    private func runTypeset(show: Bool = false, then: ((URL?, Bool) -> Void)? = nil) {
         guard let proj = project, !typesetter.isRunning else { return }
         spinner.startAnimation(nil)
         status.stringValue = "Typesetting…"
@@ -1100,7 +1150,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                 bottom.note("LaTeX stopped: " + (failure.split(separator: "\n").last.map(String.init) ?? failure), level: .error)
                 alert("LaTeX stopped", failure)
             }
-            then?()
+            then?(pdfURL, !errors.isEmpty || failure != nil)
         }
     }
 
@@ -1114,8 +1164,68 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
     }
 
     @objc private func switchView() { if view.selectedSegment == 1 { showPDF() } else { showPage() } }
-    private func showPDF() { view.selectedSegment = 1; page.isHidden = true; pdf.isHidden = false }
-    private func showPage() { view.selectedSegment = 0; pdf.isHidden = true; page.isHidden = false }
+    private func showPDF() { view.isHidden = false; view.selectedSegment = 1; page.isHidden = true; pdf.isHidden = false }
+    private func showPage() { view.selectedSegment = 0; view.isHidden = true; pdf.isHidden = true; page.isHidden = false }
+    @objc func showPageView(_ sender: Any?) { showPage() }
+
+    // MARK: zoom
+
+    /// The page's zoom: 1 is the paper as wide as the pane. Kept between launches, the same in every window.
+    static let pageZooms: [Double] = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
+    static var pageZoom: Double {
+        get { let v = UserDefaults.standard.double(forKey: "zoom.page"); return v >= 0.25 && v <= 4 ? v : 1 }
+        set { UserDefaults.standard.set(newValue, forKey: "zoom.page") }
+    }
+    private let pageZoomLabel = NSButton(title: "100%", target: nil, action: nil)
+    private let sourceZoomLabel = NSButton(title: "100%", target: nil, action: nil)
+
+    /// Zoom out, the size (click: back to 100%), zoom in.
+    private func zoomControls(page: Bool) -> [NSView] {
+        let what = page ? "the page" : "the source"
+        let out = barButton("minus.magnifyingglass", "Zoom out \(what)", self, page ? #selector(pageZoomOut(_:)) : #selector(sourceZoomOut(_:)))
+        let into = barButton("plus.magnifyingglass", "Zoom in \(what)", self, page ? #selector(pageZoomIn(_:)) : #selector(sourceZoomIn(_:)))
+        let label = page ? pageZoomLabel : sourceZoomLabel
+        label.isBordered = false
+        label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        label.contentTintColor = Theme.ink(0.6)
+        label.target = self
+        label.action = page ? #selector(pageActualSize(_:)) : #selector(sourceActualSize(_:))
+        label.toolTip = "Back to 100% (\(what))"
+        label.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        return [out, label, into]
+    }
+
+    private func updateZoomLabels() {
+        pageZoomLabel.title = "\(Int((Self.pageZoom * 100).rounded()))%"
+        sourceZoomLabel.title = "\(Int((Highlighter.size / Highlighter.defaultSize * 100).rounded()))%"
+    }
+
+    private func zoomPage(_ step: Int) {
+        let now = Self.pageZoom
+        if step == 0 { Self.pageZoom = 1 }
+        else if step > 0 { Self.pageZoom = Self.pageZooms.first { $0 > now + 0.001 } ?? now }
+        else { Self.pageZoom = Self.pageZooms.last { $0 < now - 0.001 } ?? now }
+        page.setZoom(Self.pageZoom)
+        updateZoomLabels()
+    }
+
+    private func zoomSource(_ step: Int) {
+        Highlighter.zoom(step)
+        updateZoomLabels()
+    }
+
+    @objc func pageZoomIn(_ sender: Any?) { zoomPage(1) }
+    @objc func pageZoomOut(_ sender: Any?) { zoomPage(-1) }
+    @objc func pageActualSize(_ sender: Any?) { zoomPage(0) }
+    @objc func sourceZoomIn(_ sender: Any?) { zoomSource(1) }
+    @objc func sourceZoomOut(_ sender: Any?) { zoomSource(-1) }
+    @objc func sourceActualSize(_ sender: Any?) { zoomSource(0) }
+
+    /// View ▸ Zoom In, Zoom Out, Actual Size: the source when it has the keyboard, else the page.
+    private var sourceHasFocus: Bool { window.firstResponder === source.text }
+    @objc func zoomIn(_ sender: Any?) { if sourceHasFocus { zoomSource(1) } else { zoomPage(1) } }
+    @objc func zoomOut(_ sender: Any?) { if sourceHasFocus { zoomSource(-1) } else { zoomPage(-1) } }
+    @objc func actualSize(_ sender: Any?) { if sourceHasFocus { zoomSource(0) } else { zoomPage(0) } }
 
     @objc func revealInPage(_ sender: Any?) { showPage(); page.reveal(source.text.selectedRange().location, file: current) }
 
@@ -1199,7 +1309,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(save(_:)), #selector(typeset(_:)), #selector(revert(_:)), #selector(showInFinder(_:)),
+        case #selector(save(_:)), #selector(typeset(_:)), #selector(exportPDF(_:)), #selector(revert(_:)), #selector(showInFinder(_:)),
              #selector(revealInPage(_:)), #selector(revealInPDF(_:)), #selector(toggleSuggesting(_:)),
              #selector(nameVersion(_:)), #selector(showVersionHistory(_:)), #selector(exportWord(_:)), #selector(importWord(_:)),
              #selector(exportArxiv(_:)), #selector(switchTemplate(_:)), #selector(askAgent(_:)), #selector(insert(_:)), #selector(format(_:)):
@@ -1422,7 +1532,7 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
                                     }
                                 }
                             }
-                            runTypeset { [self] in
+                            runTypeset { [self] _, _ in
                                 t["messages"] = bottom.notes.map(\.message)
                                 _ = try? VersionStore(root: proj.root).create(name: "After", author: "Test", main: proj.main, files: snapshot(proj))
                                 showVersionHistory(nil)

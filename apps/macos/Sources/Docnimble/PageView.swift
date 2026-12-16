@@ -9,7 +9,7 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
     /// The page was edited: the files it shows, as LaTeX ({path: text}).
     var onEdited: (([String: String]) -> Void)?
     /// The page was clicked on a block drawn from the source between these offsets of a file.
-    var onReveal: ((String, Int, Int) -> Void)?
+    var onReveal: ((String, Int, Int, Int) -> Void)?
     /// The headings ({index, level, num, text}) and the numbers of words and characters.
     var onOutline: (([[String: Any]], Int, Int) -> Void)?
     /// The words and characters selected on the page (nil: nothing is).
@@ -58,7 +58,8 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         let folder = project.root
         let base = folder.absoluteString.hasSuffix("/") ? folder.absoluteString : folder.absoluteString + "/"
         let opts: [String: Any] = ["base": base, "keep": keep, "path": project.main, "files": project.texFiles,
-                                   "bibs": project.bibFiles, "me": me, "outside": DocumentController.suggestsOutsideEdits]
+                                   "bibs": project.bibFiles, "classes": project.styleFiles, "me": me, "zoom": DocumentController.pageZoom,
+                                   "outside": DocumentController.suggestsOutsideEdits]
         let tex = project.buffers[project.main]?.text ?? ""
         whenReady { [weak self] in
             guard let self else { return }
@@ -113,6 +114,8 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
 
     /// Show the block at this offset of a file.
     func reveal(_ offset: Int, file: String) { whenReady { [weak self] in self?.call("DN.reveal(\(offset), \(Self.js(file)))") } }
+    /// The page's zoom (1: the paper as wide as the pane).
+    func setZoom(_ z: Double) { whenReady { [weak self] in self?.call("DN.setZoom(\(z))") } }
     func focus() { window?.makeFirstResponder(web); call("DN.focus()") }
 
     func call(_ js: String, _ done: ((Any?) -> Void)? = nil) {
@@ -142,7 +145,7 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
         case "edited": if let f = body["files"] as? [String: String] { onEdited?(f) }
         case "reveal":
             if let from = (body["from"] as? NSNumber)?.intValue, let to = (body["to"] as? NSNumber)?.intValue {
-                onReveal?(body["file"] as? String ?? "", from, to)
+                onReveal?(body["file"] as? String ?? "", from, to, (body["at"] as? NSNumber)?.intValue ?? -1)
             }
         case "outline": onOutline?(body["items"] as? [[String: Any]] ?? [], (body["words"] as? NSNumber)?.intValue ?? 0, (body["chars"] as? NSNumber)?.intValue ?? 0)
         case "selection":

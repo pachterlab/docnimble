@@ -34,7 +34,7 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
         tv.isContinuousSpellCheckingEnabled = true
         tv.isGrammarCheckingEnabled = true
         tv.smartInsertDeleteEnabled = false
-        tv.font = Theme.mono(12.5)
+        tv.font = Theme.mono(Highlighter.size)
         tv.textContainerInset = NSSize(width: 6, height: 10)
         tv.delegate = self
         tv.textStorage?.delegate = self
@@ -44,6 +44,8 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
             v.text.insertionPointColor = Theme.accent
             v.rehighlightAll()
         }
+        // the source's size, the same in every window (View ▸ Zoom In, and the buttons above the source)
+        NotificationCenter.default.addObserver(forName: Highlighter.sizeChanged, object: nil, queue: .main) { [weak self] _ in self?.applySize() }
         scroll.hasVerticalRuler = true
         scroll.verticalRulerView = LineNumbers(textView: tv, editor: self)
         scroll.rulersVisible = true
@@ -202,6 +204,26 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
         text.setSelectedRange(NSRange(location: r.location, length: 0))
     }
 
+    /// Put the caret at `offset` and light up the row it is on, as the source pane wraps it (a paragraph written as
+    /// one long line lights up one row, not all of it).
+    func revealRow(at offset: Int) {
+        let n = (text.string as NSString).length
+        let at = max(0, min(offset, n))
+        var row = NSRange(location: at, length: 0)
+        if let lm = text.layoutManager, n > 0 {
+            let glyph = lm.glyphIndexForCharacter(at: min(at, n - 1))
+            var fragment = NSRange()
+            lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &fragment)
+            row = lm.characterRange(forGlyphRange: fragment, actualGlyphRange: nil)
+            // without the line break at its end
+            let s = text.string as NSString
+            while row.length > 0, let c = Unicode.Scalar(s.character(at: NSMaxRange(row) - 1)), CharacterSet.newlines.contains(c) { row.length -= 1 }
+        }
+        text.scrollRangeToVisible(row)
+        if row.length > 0 { text.showFindIndicator(for: row) }
+        text.setSelectedRange(NSRange(location: at, length: 0))
+    }
+
     /// Select a stretch (shown while the page has the focus) and scroll to where it starts.
     func select(_ range: NSRange) {
         let n = (text.string as NSString).length
@@ -243,6 +265,22 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
         Highlighter.apply(to: ts, in: lines)
     }
 
+    /// Draw the text at the size now chosen (Highlighter.size), keeping the same place in view.
+    private func applySize() {
+        let first = text.layoutManager.map { lm in
+            lm.characterRange(forGlyphRange: lm.glyphRange(forBoundingRect: scroll.contentView.bounds, in: text.textContainer!), actualGlyphRange: nil).location
+        } ?? 0
+        text.font = Theme.mono(Highlighter.size)
+        text.typingAttributes = Highlighter.base
+        rehighlightAll()
+        (scroll.verticalRulerView as? LineNumbers)?.resize()
+        if let lm = text.layoutManager, let tc = text.textContainer, first > 0 {
+            let r = lm.boundingRect(forGlyphRange: lm.glyphRange(forCharacterRange: NSRange(location: first, length: 0), actualCharacterRange: nil), in: tc)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, r.minY)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
     func rehighlightAll() {
         guard let ts = text.textStorage else { return }
         ts.beginEditing()
@@ -253,8 +291,23 @@ final class SourceEditor: NSView, NSTextViewDelegate, NSTextStorageDelegate {
 
 /// LaTeX colouring: commands, environments, maths, comments.
 enum Highlighter {
+    /// The source's font size: 12.5 points at 100%, kept between launches.
+    static let defaultSize: CGFloat = 12.5
+    static let sizes: [CGFloat] = [8, 9, 10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32]
+    static let sizeChanged = Notification.Name("DocnimbleSourceSize")
+    static var size: CGFloat {
+        get { let v = UserDefaults.standard.double(forKey: "zoom.source"); return v >= 6 && v <= 48 ? CGFloat(v) : defaultSize }
+        set { UserDefaults.standard.set(Double(newValue), forKey: "zoom.source"); NotificationCenter.default.post(name: sizeChanged, object: nil) }
+    }
+    /// One step bigger (+1), smaller (-1), or back to the usual size (0).
+    static func zoom(_ step: Int) {
+        let now = size
+        if step == 0 { size = defaultSize }
+        else if step > 0 { size = sizes.first { $0 > now + 0.01 } ?? now }
+        else { size = sizes.last { $0 < now - 0.01 } ?? now }
+    }
     static var base: [NSAttributedString.Key: Any] {
-        [.font: Theme.mono(12.5), .foregroundColor: NSColor.textColor]
+        [.font: Theme.mono(Highlighter.size), .foregroundColor: NSColor.textColor]
     }
     private static let command = try! NSRegularExpression(pattern: #"\\(?:[A-Za-z@]+\*?|.)"#)
     private static let env = try! NSRegularExpression(pattern: #"\\(begin|end)\{([^}]*)\}"#)
@@ -287,13 +340,13 @@ enum Highlighter {
         for m in braces.matches(in: s, range: range) { ts.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: m.range) }
         for m in comment.matches(in: s, range: range) {
             ts.addAttribute(.foregroundColor, value: commentColor, range: m.range)
-            ts.addAttribute(.font, value: NSFontManager.shared.convert(Theme.mono(12.5), toHaveTrait: .italicFontMask), range: m.range)
+            ts.addAttribute(.font, value: NSFontManager.shared.convert(Theme.mono(Highlighter.size), toHaveTrait: .italicFontMask), range: m.range)
         }
     }
 }
 
 /// Line numbers beside the source.
-private final class LineNumbers: NSRulerView {
+final class LineNumbers: NSRulerView {
     private weak var tv: NSTextView?
     private weak var editor: SourceEditor?
 
@@ -302,17 +355,21 @@ private final class LineNumbers: NSRulerView {
         editor = e
         super.init(scrollView: textView.enclosingScrollView, orientation: .verticalRuler)
         clientView = textView
-        ruleThickness = 40
+        resize()
         NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: textView.enclosingScrollView?.contentView,
                                                queue: .main) { [weak self] _ in self?.needsDisplay = true }
     }
     required init(coder: NSCoder) { fatalError() }
 
+    /// The numbers' size follows the text's.
+    var numberFont: NSFont { Theme.mono(max(8, (Highlighter.size * 0.8).rounded())) }
+    func resize() { ruleThickness = max(40, (Highlighter.size * 3.2).rounded()); needsDisplay = true }
+
     override func drawHashMarksAndLabels(in rect: NSRect) {
         guard let tv = tv, let lm = tv.layoutManager, let tc = tv.textContainer else { return }
         Theme.codeBackground.setFill(); bounds.fill()
         let s = tv.string as NSString
-        let attrs: [NSAttributedString.Key: Any] = [.font: Theme.mono(10), .foregroundColor: NSColor.tertiaryLabelColor]
+        let attrs: [NSAttributedString.Key: Any] = [.font: numberFont, .foregroundColor: NSColor.tertiaryLabelColor]
         let visible = tv.enclosingScrollView?.contentView.bounds ?? tv.visibleRect
         let glyphs = lm.glyphRange(forBoundingRect: visible, in: tc)
         let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)

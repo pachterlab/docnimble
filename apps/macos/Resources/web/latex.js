@@ -1125,6 +1125,9 @@ function renderFloat(b, state) {
     }
     el.dataset.counter = isTable ? 'table' : 'figure';
     if (label) el.dataset.label = label;
+    // a size set for the whole float (\footnotesize before its tabular): the page's format draws it at that size
+    const sized = /\\(tiny|scriptsize|footnotesize|small|normalsize|large|Large)\b/.exec(body.slice(0, Math.max(0, body.search(/\\begin\{(tabular|tabularx|longtable)/)) || body.length));
+    if (sized) el.dataset.size = sized[1];
     return el;
 }
 
@@ -1576,7 +1579,10 @@ function number(rootEl) {
         if (el.classList.contains('dn-float')) {
             const n = el.dataset.counter === 'table' ? ++tab : ++fig;
             const lead = el.querySelector('.dn-caption-num');
-            if (lead) lead.textContent = lead.dataset.prefix + ' ' + n + ': ';
+            // the document's format names them (bioRxiv's "Fig. 1."); else LaTeX's "Figure 1: "
+            const ds = rootEl.dataset || {};
+            const name = (el.dataset.counter === 'table' ? ds.tableName : ds.figureName) || lead && lead.dataset.prefix;
+            if (lead) lead.textContent = name + ' ' + n + (ds.captionSep !== undefined ? ds.captionSep : ': ');
             el.dataset.num = String(n);
             if (el.dataset.label) labels[el.dataset.label] = String(n);
             continue;
@@ -2035,7 +2041,98 @@ function blockAt(rootEl, offset, file) {
     return best;
 }
 
-root.DNLatex = { parse, parseBlocks, parseInline, render, renderFragment, inlineFragment, serialize, serializeFiles, number, drawMath,
+/** Where in a block's source `src` a place on the page is: `before` and `after` are the page's text on either side of
+ *  it, `fraction` how far through the block's text it is. A run of the words just before it (else just after it) is
+ *  found in the source, the way it would be written there (spaces as any whitespace or ~, quotes and dashes as LaTeX
+ *  writes them); of several, the one nearest the same fraction of the source. An offset into `src`. */
+function sourceOffsetAt(src, before, after, fraction) {
+    const guess = Math.round(Math.max(0, Math.min(1, fraction || 0)) * src.length);
+    const pattern = text => text.split('').map(c => {
+        if (/\s|\u00a0/.test(c)) return '[\\s~]+';
+        if (c === '\u201c') return '(?:``|\u201c|")';
+        if (c === '\u201d') return "(?:''|\u201d|\")";
+        if (c === '\u2018') return "(?:`|\u2018)";
+        if (c === '\u2019') return "(?:'|\u2019)";
+        if (c === '\u2013') return '(?:--|\u2013)';
+        if (c === '\u2014') return '(?:---|\u2014)';
+        if (c === '%' || c === '$' || c === '&' || c === '#' || c === '_') return '\\\\?\\' + c;
+        return c.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&');
+    }).join('').replace(/(\[\\s~\]\+)+/g, '[\\s~]+');
+    const nearest = (re, end) => {
+        let best = null, m;
+        re.lastIndex = 0;
+        while ((m = re.exec(src))) {
+            const at = end ? m.index + m[0].length : m.index;
+            if (best === null || Math.abs(at - guess) < Math.abs(best - guess)) best = at;
+            if (m[0].length === 0) re.lastIndex++;
+        }
+        return best;
+    };
+    // the words just before the place: as many as are found (a word broken by markup stops it)
+    const tail = (before || '').replace(/\s+/g, ' ');
+    for (const n of [40, 24, 14, 8, 4]) {
+        if (tail.length < Math.min(n, 4)) break;
+        const t = tail.slice(-n).replace(/^\S*\s/, n < tail.length ? '' : '$&');
+        if (t.trim().length < 3) continue;
+        const at = nearest(new RegExp(pattern(t), 'g'), true);
+        if (at !== null) return at;
+    }
+    const head = (after || '').replace(/\s+/g, ' ');
+    for (const n of [24, 14, 8, 4]) {
+        const t = head.slice(0, n).replace(/\s\S*$/, n < head.length ? '' : '$&');
+        if (t.trim().length < 3) continue;
+        const at = nearest(new RegExp(pattern(t), 'g'), false);
+        if (at !== null) return at;
+    }
+    return guess;
+}
+
+/** The other way: where on the page a place in a block's source is. `src` is the block's source and `at` the place
+ *  in it; `text` is the block's text on the page. The plain words just after the place (else just before it) are
+ *  looked for in the text, the one nearest the same fraction of it. An offset into `text`. */
+function pageOffsetAt(text, src, at, end) {
+    const guess = Math.round((src.length ? at / src.length : 0) * text.length);
+    // the words LaTeX writes as they are shown: up to the next command, maths, brace or comment
+    const plainOf = t => t.replace(/``/g, '\u201c').replace(/''/g, '\u201d').replace(/---/g, '\u2014').replace(/--/g, '\u2013')
+        .replace(/~/g, ' ').replace(/\\([%$&#_])/g, '$1');
+    const after = plainOf(src.slice(at, at + 80)).split(/[\\$%{}^]/)[0];
+    const before = plainOf(src.slice(Math.max(0, at - 80), at)).split(/[\\$%{}^]/).pop();
+    const pattern = t => t.trim().split(/\s+/).map(w => w.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')).join('\\s+');
+    const nearest = (needle, end) => {
+        if (needle.trim().length < 3) return null;
+        const re = new RegExp(pattern(needle), 'g');
+        let best = null, m;
+        while ((m = re.exec(text))) {
+            const k = end ? m.index + m[0].length : m.index;
+            if (best === null || Math.abs(k - guess) < Math.abs(best - guess)) best = k;
+            if (!m[0].length) re.lastIndex++;
+        }
+        return best;
+    };
+    // whole words from the place on, or up to it (a place in the middle of a word keeps its part of it); the end of a
+    // selection goes by the words before it, its start by those after it
+    const fromAfter = () => {
+        for (const n of [30, 16, 8]) {
+            const t = after.replace(/^\s+/, '').slice(0, n).replace(/\s\S*$/, n < after.length ? '' : '$&');
+            const k = nearest(t, false);
+            if (k !== null) return k;
+        }
+        return null;
+    };
+    const fromBefore = () => {
+        for (const n of [30, 16, 8]) {
+            const t = before.replace(/\s+$/, '').slice(-n).replace(/^\S*\s/, n < before.length ? '' : '$&');
+            const k = nearest(t, true);
+            if (k !== null) return k;
+        }
+        return null;
+    };
+    const k = end ? (fromBefore() ?? fromAfter()) : (fromAfter() ?? fromBefore());
+    if (k !== null) return k;
+    return Math.max(0, Math.min(text.length, guess));
+}
+
+root.DNLatex = { sourceOffsetAt, pageOffsetAt, parse, parseBlocks, parseInline, render, renderFragment, inlineFragment, serialize, serializeFiles, number, drawMath,
     mathOf, blockAt, escapeText, canonize, specTokens, withWidth, sizeGraphic, parseBib, referenceText, authorShort, plain,
     parseOpts,
     withPackages, cssColor, hexOf };

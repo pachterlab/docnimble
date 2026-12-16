@@ -12,7 +12,12 @@ Code, Codex, Gemini CLI) that edits the same `.tex` file. Docnimble is a sibling
 - **Source (middle):** the LaTeX, with syntax colouring, line numbers, and spelling and grammar checking that skips
   commands, maths and labels. The sidebar lists the project's files and the document's outline.
 - **Page (right):** the document typeset as a page you edit like Word or Google Docs. The maths is drawn by
-  KaTeX, and section, equation, figure and theorem numbers, `\ref`s and citations are filled in. Its toolbar has:
+  KaTeX, and section, equation, figure and theorem numbers, `\ref`s and citations are filled in. The page is set the
+  way the PDF will be: the class's paper, margins, columns and fonts, and how it sets headings, the title, the
+  abstract, captions and the references (read from the class file when it is in the project, as a journal's often
+  is, and known for IEEEtran, revtex, acmart, elsarticle, amsart and llncs), with the pages marked. Page breaks are
+  close to LaTeX's, not the same. Zoom the page and the source separately (the buttons in each pane's header, or
+  ⌘= ⌘− ⌘0 for the pane you are in). Its toolbar has:
   - paragraph style, text size, bold, italic, underline, strikethrough, superscript, subscript, monospace and
     colour;
   - alignment, bulleted and numbered lists, and indent;
@@ -41,8 +46,9 @@ Code, Codex, Gemini CLI) that edits the same `.tex` file. Docnimble is a sibling
   LaTeX, or press ⌘J to go the other way. ⌘S writes the files.
 - **Projects with several files:** `\input` and `\include` files are drawn in place on the page and saved back to
   their own files. Open a chapter and Docnimble finds the main file (or reads `% !TEX root = …`).
-- **Typeset (⌘T):** runs `latexmk` and shows the exact PDF in the PDF tab. ⌘-click the PDF to jump to the source,
-  or press ⌥⌘J to find the source line in the PDF (SyncTeX). Errors and warnings are listed under Messages and
+- **PDF:** **Save PDF…** in the page's header (File ▸ Export as PDF, ⇧⌘P) runs `latexmk` and saves the PDF where you
+  choose. View ▸ Show Typeset PDF (⌘T) shows the exact PDF in place of the page, for a last look; ⌘-click it to jump
+  to the source, or press ⌥⌘J to find the source line in the PDF (SyncTeX). Errors and warnings are listed under Messages and
   marked on their lines, with the app's notes (typeset, exported, the agent's edits, fonts installed).
 - **Terminal (bottom):** a shell in the document's folder, with a Run button for your agent (Claude Code, Codex,
   Gemini CLI, or a command of your own; the default is set in Settings, ⌘,, which can also start it when a document

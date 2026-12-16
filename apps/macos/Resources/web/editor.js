@@ -13,6 +13,12 @@ let mode = 'edit';                       // or 'suggest': edits become tracked c
 let savedRange = null;
 let syncTimer = null, renumberTimer = null, outlineTimer = null;
 let lastOpts = {};
+let format = null;                       // the document's format (format.js): the PDF's look, or null
+let zoom = 1;                            // the page's zoom (the app's buttons): 1 is the paper as wide as the pane
+let paginateTimer = null;
+const formatStyle = document.createElement('style');
+formatStyle.id = 'dn-format';
+document.head.appendChild(formatStyle);
 
 function post(type, data) {
     const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.dn;
@@ -26,6 +32,7 @@ function markDirty() {
     syncTimer = setTimeout(sync, 450);
     clearTimeout(renumberTimer);
     renumberTimer = setTimeout(() => { L.number(page); layoutMargin(); }, 250);
+    schedulePaginate();
     scheduleOutline();
 }
 
@@ -52,7 +59,10 @@ window.DN = {
         const scroll = window.scrollY;
         const caret = opts.keep ? caretPosition() : null;
         lastOpts = opts;
-        state = L.render(L.parse(tex, opts), page, { katex: window.katex, base: opts.base || '', me: opts.me || null });
+        if (opts.zoom) setZoomFactor(opts.zoom);
+        const doc = L.parse(tex, opts);
+        applyFormat(doc);
+        state = L.render(doc, page, { katex: window.katex, base: opts.base || '', me: opts.me || null });
         showFont();
         if (opts.outside !== undefined) setOutside(!!opts.outside);
         updateChanges();
@@ -62,8 +72,19 @@ window.DN = {
         if (opts.keep) { window.scrollTo(0, scroll); if (caret) restoreCaret(caret); }
         updateToolbar();
         layoutMargin();
+        paginate();
         scheduleOutline(0);
         if (!find.hidden) runFind();
+        return true;
+    },
+    /** Zoom the page (1: the paper as wide as the pane), keeping the same place in view. */
+    setZoom(z) {
+        const at = document.documentElement.scrollHeight ? (window.scrollY + window.innerHeight / 2) / document.documentElement.scrollHeight : 0;
+        setZoomFactor(z);
+        fitPaper();
+        paginate();
+        layoutMargin();
+        window.scrollTo(window.scrollX, Math.max(0, at * document.documentElement.scrollHeight - window.innerHeight / 2));
         return true;
     },
     /** The main file as the page shows it. */
@@ -115,8 +136,10 @@ window.DN = {
                 (el.parentNode === page || el.parentNode.classList.contains('dn-include')) && +el.dataset.to > from && +el.dataset.from < to);
             const a = blocks[0], b = blocks[blocks.length - 1];
             if (!a) { if (mirrorShown) sel.removeAllRanges(); mirrorShown = false; return; }
-            r.setStart(a, 0);
-            r.setEnd(b, b.childNodes.length);
+            // from the words the source selection starts at to those it ends at, found in the blocks' text
+            const s = pagePointOf(a, from, false), e = pagePointOf(b, to, true);
+            try { r.setStart(s.node, s.offset); r.setEnd(e.node, e.offset); } catch (err) { r.setStart(a, 0); r.setEnd(b, b.childNodes.length); }
+            if (r.collapsed) { r.setStart(a, 0); r.setEnd(b, b.childNodes.length); }
         }
         sel.removeAllRanges(); sel.addRange(r);
         mirrorShown = true;
@@ -155,11 +178,14 @@ function caretPosition() {
     const r = document.createRange();
     r.setStart(block, 0);
     r.setEnd(sel.anchorNode, sel.anchorOffset);
-    return { index: Array.prototype.indexOf.call(page.childNodes, block), chars: r.toString().length };
+    return { index: topBlocks().indexOf(block), chars: r.toString().length };
 }
 
+/** The page's top-level nodes, without the gaps between pages (they come and go as the page is laid out). */
+function topBlocks() { return Array.from(page.childNodes).filter(n => !(n.classList && n.classList.contains('dn-pagegap'))); }
+
 function restoreCaret(c) {
-    const block = page.childNodes[c.index];
+    const block = topBlocks()[c.index];
     if (!block) return;
     const w = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
     let left = c.chars;
@@ -623,6 +649,161 @@ function insertChar(x) {
 charsInput.addEventListener('input', fillChars);
 chars.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); chars.hidden = true; page.focus(); } });
 
+// --- the document's format: the page set the way the PDF will be ------------------------------------------------
+//
+// format.js reads the class and the preamble (with the project's own .cls and .sty files) for the paper, its margins,
+// the columns, the fonts and how headings, the title, the abstract and captions are set. The page is drawn at the
+// paper's size, scaled to fit the pane (--pt: the pixels a TeX point takes). Pages are shown by gaps between the
+// blocks (.dn-pagegap, page chrome that serializes to nothing): in two columns, the blocks between two gaps share a
+// sheet, balanced over its columns as LaTeX fills them. A paragraph isn't split across sheets, so the page breaks are
+// near LaTeX's, not the same.
+
+function applyFormat(doc) {
+    const F = window.DNFormat;
+    format = null;
+    try { format = F ? F.formatOf(doc.pre || '', lastOpts.classes || {}) : null; } catch (e) { console.error(e); }
+    const shown = Object.fromEntries((fonts.gyre || []).map(g => [g[0], g[1]]));
+    formatStyle.textContent = format ? F.formatCss(format, shown) : '';
+    page.classList.toggle('dn-format', !!format);
+    // the names captions are numbered with (L.number reads them)
+    if (format) {
+        page.dataset.figureName = format.caption.figure;
+        page.dataset.tableName = format.caption.table;
+        page.dataset.captionSep = format.caption.sep;
+    } else {
+        delete page.dataset.figureName; delete page.dataset.tableName; delete page.dataset.captionSep;
+    }
+    fitPaper();
+}
+
+function setZoomFactor(z) {
+    zoom = Math.min(4, Math.max(0.25, +z || 1));
+    // a page without a format (slides) zooms its text
+    page.style.setProperty('--zoom', String(zoom));
+}
+
+/** Scale the paper to the pane's width (at most a little over its real size), times the zoom. True when the scale
+ *  changed. */
+function fitPaper() {
+    const before = page.style.getPropertyValue('--pt');
+    if (!format) { page.style.removeProperty('--pt'); return before !== ''; }
+    const side = document.body.classList.contains('has-margin') ? 258 : 0;
+    const room = Math.max(240, document.documentElement.clientWidth - 40 - side);
+    const pt = Math.min(1.75, room / format.paper[0]) * zoom;
+    const now = pt.toFixed(4) + 'px';
+    page.style.setProperty('--pt', now);
+    return now !== before;
+}
+
+// a picture that loads changes the height of its figure
+page.addEventListener('load', e => { if (format && e.target.tagName === 'IMG') schedulePaginate(200); }, true);
+
+function schedulePaginate(delay) {
+    clearTimeout(paginateTimer);
+    paginateTimer = setTimeout(paginate, delay === undefined ? 700 : delay);
+}
+
+/** The blocks pages can break between: those of `root` (the page), and of the files it brings in. */
+function pageBlocks(root) {
+    const out = [];
+    const walk = parent => {
+        for (const n of parent.children) {
+            if (n.classList.contains('dn-chrome')) continue;
+            if (n.classList.contains('dn-include')) { walk(n); continue; }
+            out.push(n);
+        }
+    };
+    walk(root);
+    return out;
+}
+
+/** Put the gaps between pages: measure each block in a column (one across the page, such as the title or a
+ *  figure*, at the text's width), fill each sheet's columns to the text's height, and start a new sheet before the
+ *  block that would overflow it. The blocks are measured in a copy of the page out of sight, in one column: the page
+ *  itself stays in its columns (WebKit misplaces blocks across the columns when they are taken away and back). */
+function paginate() {
+    clearTimeout(paginateTimer);
+    page.querySelectorAll('.dn-pagegap').forEach(g => g.remove());
+    if (!format) return;
+    const pt = parseFloat(page.style.getPropertyValue('--pt')) || 1;
+    const cols = format.columns;
+    const height = format.textheight * pt;
+    const blocks = pageBlocks(page);
+    if (!blocks.length) return;
+    const spans = blocks.map(b => cols > 1 && getComputedStyle(b).columnSpan === 'all');
+
+    const probe = page.cloneNode(true);
+    probe.removeAttribute('contenteditable');
+    probe.classList.add('dn-measure');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.style.cssText = page.style.cssText + ';position:absolute;left:-100000px;top:0;visibility:hidden;pointer-events:none';
+    const copies = pageBlocks(probe);
+    // pictures as big as they are drawn on the page (a copy may not have loaded its picture yet)
+    const liveImgs = page.querySelectorAll('img'), copyImgs = probe.querySelectorAll('img');
+    copyImgs.forEach((img, i) => {
+        const r = liveImgs[i] && liveImgs[i].getBoundingClientRect();
+        if (r && r.height) { img.style.width = r.width + 'px'; img.style.height = r.height + 'px'; img.style.maxWidth = 'none'; }
+    });
+    copies.forEach((c, i) => { if (spans[i]) c.classList.add('dn-spanning'); });
+    document.body.appendChild(probe);
+    const tops = copies.map(c => c.getBoundingClientRect().top);
+    const last = copies[copies.length - 1];
+    const end = last.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(last).marginBottom) || 0);
+    const inline = copies.map(c => getComputedStyle(c).display === 'inline');
+    probe.remove();
+
+    const breaks = [];
+    let used = 0;
+    for (let i = 0; i < blocks.length; i++) {
+        const h = (i + 1 < blocks.length ? tops[i + 1] : end) - tops[i];
+        if (h <= 0) continue;
+        const cost = spans[i] ? h * cols : h;
+        // a run-in heading stays with the paragraph after it
+        if (used > 0 && used + cost > cols * height && !(i > 0 && inline[i - 1])) { breaks.push(i); used = 0; }
+        used += cost;
+        if (blocks[i].classList.contains('dn-pagebreak') || /^\\(newpage|clearpage|cleardoublepage)\b/.test(blocks[i].dataset.tex || '')) {
+            if (i + 1 < blocks.length) breaks.push(i + 1);
+            used = 0;
+        }
+    }
+    const gaps = [];
+    for (const i of Array.from(new Set(breaks)).sort((a, b) => a - b)) {
+        const gap = document.createElement('div');
+        gap.className = 'dn-chrome dn-pagegap';
+        gap.contentEditable = 'false';
+        gap.dataset.page = String(gaps.length + 1);
+        blocks[i].parentNode.insertBefore(gap, blocks[i]);
+        gaps.push(gap);
+    }
+    if (!gaps.length) return;
+    // WebKit can leave a block across the columns where it was before the page changed (drawn at the end): taking
+    // its span away and back has it placed again
+    const across = blocks.filter((b, i) => spans[i]).concat(gaps);
+    const misplaced = () => {
+        let prev = -Infinity;
+        for (const el of across.slice().sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)) {
+            const t = el.getBoundingClientRect().top;
+            if (t < prev) return true;
+            prev = t;
+        }
+        return false;
+    };
+    for (let tries = 0; cols > 1 && tries < 3 && misplaced(); tries++) {
+        across.forEach(el => { el.style.columnSpan = 'none'; });
+        void page.offsetHeight;
+        across.forEach(el => { el.style.columnSpan = ''; if (!el.getAttribute('style')) el.removeAttribute('style'); });
+        void page.offsetHeight;
+    }
+    // each sheet as tall as the paper: the gap after a short one is pushed down to the foot of its page
+    const rects = gaps.map(g => g.getBoundingClientRect());
+    const top = page.getBoundingClientRect().top + format.top * pt;
+    for (let k = 0; k < gaps.length; k++) {
+        const start = k === 0 ? top : rects[k - 1].bottom;
+        const fill = height - (rects[k].top - start);
+        if (fill > 1) gaps[k].style.marginTop = fill.toFixed(1) + 'px';
+    }
+}
+
 // --- the document's font: \setmainfont (fontspec), shown on the page -------------------------------------------------
 
 let fonts = { installed: [], office: [], gyre: [] };
@@ -675,8 +856,59 @@ page.addEventListener('click', e => {
     const img = e.target.closest('#page .dn-float img.dn-graphic');
     if (img) { selectPicture(img); } else hidePictureHandle();
     const el = e.target.closest('#page [data-from]');
-    if (el) post('reveal', { from: +el.dataset.from, to: +el.dataset.to, file: el.dataset.file || '' });
+    if (el) post('reveal', { from: +el.dataset.from, to: +el.dataset.to, file: el.dataset.file || '', at: clickedOffset(el) });
 });
+
+/** The offset in the file of the caret a click put in a block (its row is shown in the source), or -1. */
+function clickedOffset(el) {
+    const sel = window.getSelection();
+    if (!sel.rangeCount || !el.contains(sel.anchorNode)) return -1;
+    return sourceOffsetOf(el, sel.anchorNode, sel.anchorOffset);
+}
+
+/** The source a block was drawn from: the text of its file as drawn, or null. */
+function blockSource(el) {
+    if (!state) return null;
+    const doc = el.dataset.file && state.docs && state.docs[el.dataset.file] ? state.docs[el.dataset.file] : state.doc;
+    if (!doc || (el.dataset.file || doc.path) !== doc.path) return null;
+    const src = (doc.tex || '').slice(+el.dataset.from, +el.dataset.to);
+    return src || null;
+}
+
+/** The offset in its file of a point (node, offset) in a block, or -1. */
+function sourceOffsetOf(el, node, offset) {
+    const src = blockSource(el);
+    if (src === null) return -1;
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    const all = r.toString();
+    r.setEnd(node, offset);
+    const before = r.toString();
+    return +el.dataset.from + L.sourceOffsetAt(src, before, all.slice(before.length), all.length ? before.length / all.length : 0);
+}
+
+/** The point in a block's text `k` characters in: {node, offset}. */
+function pointAt(el, k) {
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let last = null;
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+        if (k <= n.data.length) return { node: n, offset: k };
+        k -= n.data.length;
+        last = n;
+    }
+    return last ? { node: last, offset: last.data.length } : { node: el, offset: el.childNodes.length };
+}
+
+/** The point on the page of offset `at` of the source of block `el` (at its start or end when outside it). */
+function pagePointOf(el, at, end) {
+    const from = +el.dataset.from, to = +el.dataset.to, src = blockSource(el);
+    if (src === null || at <= from && !end || at >= to && end) return end ? { node: el, offset: el.childNodes.length } : { node: el, offset: 0 };
+    if (at <= from) return { node: el, offset: 0 };
+    if (at >= to) return { node: el, offset: el.childNodes.length };
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    return pointAt(el, L.pageOffsetAt(r.toString(), src, at - from, end));
+}
 
 // --- maths and footnotes: their LaTeX in a popover ------------------------------------------------------------------
 
@@ -1109,7 +1341,11 @@ handle.addEventListener('mousedown', e => {
     document.addEventListener('mouseup', up);
 });
 window.addEventListener('scroll', () => { if (picture) selectPicture(picture); layoutMargin(); }, { passive: true });
-window.addEventListener('resize', () => { if (picture) selectPicture(picture); layoutMargin(); });
+window.addEventListener('resize', () => {
+    if (fitPaper()) schedulePaginate(100);
+    if (picture) selectPicture(picture);
+    layoutMargin();
+});
 
 // --- suggesting: edits as tracked changes (\added, \deleted) -------------------------------------------------------
 
@@ -1273,7 +1509,10 @@ function layoutMargin() {
     if (margin.querySelector('textarea')) return;
     const marks = Array.from(page.querySelectorAll('mark.dn-highlight, .dn-cmt, .dn-added, .dn-deleted, .dn-replaced'))
         .filter(el => !el.closest('.dn-replaced') || el.classList.contains('dn-replaced'));
-    document.body.classList.toggle('has-margin', marks.length > 0);
+    if (document.body.classList.contains('has-margin') !== marks.length > 0) {
+        document.body.classList.toggle('has-margin', marks.length > 0);
+        if (fitPaper()) schedulePaginate(0);
+    }
     margin.replaceChildren();
     if (!marks.length) return;
     const top0 = margin.getBoundingClientRect().top;
@@ -1505,7 +1744,12 @@ function sourceSpan(r) {
     if (!tops.length) return {};
     const file = tops[0].dataset.file || state.doc.path;
     const same = tops.filter(el => (el.dataset.file || state.doc.path) === file);
-    return { file, from: +same[0].dataset.from, to: +same[same.length - 1].dataset.to };
+    const a = same[0], b = same[same.length - 1];
+    let from = +a.dataset.from, to = +b.dataset.to;
+    // the words selected, found in their blocks' source; the blocks whole when they aren't
+    if (a.contains(r.startContainer)) { const k = sourceOffsetOf(a, r.startContainer, r.startOffset); if (k >= from) from = k; }
+    if (b.contains(r.endContainer)) { const k = sourceOffsetOf(b, r.endContainer, r.endOffset); if (k >= 0 && k <= to && k > from) to = k; }
+    return { file, from, to };
 }
 
 // the selection's words and characters, for the header (nothing selected: the document's)

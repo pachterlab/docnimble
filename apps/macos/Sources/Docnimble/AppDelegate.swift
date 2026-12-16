@@ -151,12 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Name Current Version…", #selector(DocumentController.nameVersion(_:)), "s", [.command, .option]),
             item("Version History…", #selector(DocumentController.showVersionHistory(_:)), "h", [.command, .option, .shift]),
             .separator(),
+            item("Export as PDF…", #selector(DocumentController.exportPDF(_:)), "p", [.command, .shift]),
             item("Export as Word Document…", #selector(DocumentController.exportWord(_:))),
             item("Import Word Edits…", #selector(DocumentController.importWord(_:))),
             item("Export for arXiv…", #selector(DocumentController.exportArxiv(_:))),
             item("Switch to a Journal Template…", #selector(DocumentController.switchTemplate(_:))),
             .separator(),
-            item("Typeset PDF", #selector(DocumentController.typeset(_:)), "t"),   // ⌘B is bold on the page
             item("Show in Finder", #selector(DocumentController.showInFinder(_:)), "r", [.command, .shift]),
             .separator(),
             item("Close", #selector(NSWindow.performClose(_:)), "w"),
@@ -232,8 +232,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             insert("Table of Contents", "toc"),
         ])
         menu("View", [
+            item("Show Typeset PDF", #selector(DocumentController.typeset(_:)), "t"),   // ⌘B is bold on the page
+            item("Show Page", #selector(DocumentController.showPageView(_:)), "1"),
+            .separator(),
             item("Show Source Location on the Page", #selector(DocumentController.revealInPage(_:)), "j"),
             item("Show Source Location in the PDF", #selector(DocumentController.revealInPDF(_:)), "j", [.command, .option]),
+            .separator(),
+            item("Zoom In", #selector(DocumentController.zoomIn(_:)), "="),
+            item("Zoom Out", #selector(DocumentController.zoomOut(_:)), "-"),
+            item("Actual Size", #selector(DocumentController.actualSize(_:)), "0"),
             .separator(),
             item("Toggle Sidebar", #selector(DocumentController.toggleSidebar(_:)), "s", [.command, .control]),
             item("Toggle Terminal", #selector(DocumentController.toggleTerminal(_:)), "`", [.control]),

@@ -293,3 +293,29 @@ test('a horizontal line is drawn as a line and kept as written', () => {
     assert.ok(p.root.querySelector('.dn-hrule'));
     assert.equal(p.save(), '\\begin{document}\nA.\n\n\\hrule\n\nB.\n\\end{document}');
 });
+
+test('a click on the page is found in the source: across line breaks, quotes, dashes and escapes', () => {
+    const src = "We compare PING to 16 published methods, including\ndeep-learning methods and two that build on ``foundation models''~\\cite{x}. The scaling of 50\\% cells --- fast.";
+    const after = s => src.indexOf(s) + s.length;
+    assert.equal(L.sourceOffsetAt(src, 'We compare PING to 16 published methods, including deep-lea', 'rning', 0.4), after('deep-lea'));
+    assert.equal(L.sourceOffsetAt(src, 'two that build on “foundation', ' models', 0.6), after('foundation'));
+    assert.equal(L.sourceOffsetAt(src, '[1]. The scaling of 50% ce', 'lls', 0.9), after('50\\% ce'));
+    assert.equal(L.sourceOffsetAt(src, 'cells — fa', 'st.', 0.95), after('--- fa'));
+    // a word said twice: the one at the same place in the block
+    const twice = 'the cat and the dog and the bird';
+    assert.equal(L.sourceOffsetAt(twice, 'the', ' bird', 0.8), twice.lastIndexOf('the') + 3);
+    // nothing to go by: the same fraction of the source
+    assert.equal(L.sourceOffsetAt('\\foo{}\\bar{}', '', '', 0.5), 6);
+});
+
+test('a place in the source is found on the page: the words after it, else before it', () => {
+    const src = "We compare PING to 16 published methods, including\ndeep-learning methods and two that build on ``foundation models''~\\cite{x}. The scaling of 50\\% cells.";
+    const text = 'We compare PING to 16 published methods, including deep-learning methods and two that build on “foundation models” [1]. The scaling of 50% cells.';
+    const at = w => L.pageOffsetAt(text, src, src.indexOf(w));
+    assert.equal(at('published'), text.indexOf('published'));
+    assert.equal(at('deep-learning'), text.indexOf('deep-learning'));
+    assert.equal(at('foundation'), text.indexOf('foundation'));
+    assert.equal(at('scaling'), text.indexOf('scaling'));
+    // the end of the block: after its last words
+    assert.equal(L.pageOffsetAt(text, src, src.length), text.length);
+});
