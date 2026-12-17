@@ -135,6 +135,20 @@ final class Project {
         return out
     }
 
+    /// The .aux files of the documents the main file's preamble names with xr's \externaldocument{supplemental},
+    /// by name: the page numbers its references to them from these, as the PDF does.
+    var externalAux: [String: String] {
+        guard let text = buffers[main]?.text else { return [:] }
+        var out: [String: String] = [:]
+        let re = try! NSRegularExpression(pattern: #"\\externaldocument\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}"#)
+        let ns = text as NSString
+        for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ".tex", with: "")
+            if let t = Self.read(url(name + ".aux")) { out[name] = t }
+        }
+        return out
+    }
+
     /// Put text in a file's buffer (a new file's too: it is written on the next save).
     func set(_ path: String, text: String) {
         if let b = buffers[path] { b.text = text; return }

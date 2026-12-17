@@ -497,7 +497,11 @@ function citeStyleOf(pre) {
     let style = 'numeric';
     if (nat && !/numbers/.test(nat[2] || '')) style = 'authoryear';
     if (bl && /style\s*=\s*(authoryear|apa|chicago)/.test(bl[2] || '')) style = 'authoryear';
-    return { style, sorted: !!(bst && /^(plain|abbrv|alpha|plainnat|abbrvnat|apalike|siam|ieeetr_sorted)/.test(bst[1])) };
+    const out = { style, sorted: !!(bst && /^(plain|abbrv|alpha|plainnat|abbrvnat|apalike|siam|ieeetr_sorted)/.test(bst[1])) };
+    // natbib's brackets: round unless [square]; sort&compress
+    if (nat) Object.assign(out, { natbib: true, open: /square/.test(nat[2] || '') ? '[' : '(', close: /square/.test(nat[2] || '') ? ']' : ')',
+        sort: /sort/.test(nat[2] || ''), compress: /compress/.test(nat[2] || '') });
+    return out;
 }
 
 /** A .bib file's entries: {key: {type, fields, file}}. */
@@ -755,6 +759,11 @@ function inlineCommand(s, i) {
         const a = readArgs(s, end, 2, true);
         if (a.args.length === 2) return { node: { t: 'link', href: a.args[0], c: parseInline(a.args[1]) }, end: a.end };
     }
+    // \hyperref[label]{text}: the text, a link to the label
+    if (name === 'hyperref' && s[end] === '[') {
+        const a = readArgs(s, end, 1, true);
+        if (a.args.length === 1) return atomOf(a.end, 'hyperref', { key: a.opts[0] || '', c: parseInline(a.args[0]) });
+    }
     if (name === 'url') {
         const a = readArgs(s, end, 1, true);
         if (a.args.length === 1) return { node: { t: 'link', href: a.args[0], url: true, c: [{ t: 'text', v: a.args[0] }] }, end: a.end };
@@ -997,6 +1006,8 @@ function renderBlock(b, state) {
         if (b.kind === 'command' && /^\\(newpage|clearpage|cleardoublepage|pagebreak)\b/.test(b.src)) el.classList.add('dn-pagebreak');
         if (b.kind === 'command' && /^\\tableofcontents\b/.test(b.src)) el.classList.add('dn-toc');
         if (b.kind === 'command' && /^\\hrule\b/.test(b.src)) el.classList.add('dn-hrule');
+        // a command that sets something and prints nothing (\setcounter, \renewcommand): no room on a page set like the PDF
+        if (b.kind === 'command' && /^\\(setcounter|addtocounter|stepcounter|renewcommand|newcommand|providecommand|def|gdef|let|setlength|addtolength|newlength|label|noindent|nocite|bibliographystyle|graphicspath|makeatletter|makeatother|pagestyle|thispagestyle|hypersetup|captionsetup|setlist|newtheorem|DeclareMathOperator|newcounter|raggedbottom|flushbottom|sloppy|fussy|frenchspacing|pagenumbering|externaldocument)\b/.test(b.src)) el.classList.add('dn-silent');
         if (b.kind === 'command' && /^\\(bibliography|printbibliography)\b/.test(b.src)) {
             // the references list, filled in by number() from the .bib files
             el.className = 'dn-references';
@@ -1057,6 +1068,15 @@ function renderTitle(b, state) {
             f.contentEditable = 'true';
             f.dataset.field = field;
             appendInline(f, parseInline(t[field].text.replace(/\\and\b/g, '\\quad ')), state);
+            // the lines after the authors' (affiliations, an address) in a span of their own, for the class's
+            // font for them (authblk's \Affilfont)
+            const br = field === 'author' && Array.from(f.childNodes).find(n => n.nodeName === 'BR');
+            if (br && br.nextSibling) {
+                const rest = d.createElement('span');
+                rest.className = 'dn-affil';
+                while (br.nextSibling) rest.appendChild(br.nextSibling);
+                f.appendChild(rest);
+            }
         } else if (field === 'date') {
             f.textContent = today();
         } else continue;
@@ -1128,6 +1148,11 @@ function renderFloat(b, state) {
     // a size set for the whole float (\footnotesize before its tabular): the page's format draws it at that size
     const sized = /\\(tiny|scriptsize|footnotesize|small|normalsize|large|Large)\b/.exec(body.slice(0, Math.max(0, body.search(/\\begin\{(tabular|tabularx|longtable)/)) || body.length));
     if (sized) el.dataset.size = sized[1];
+    // \setlength{\tabcolsep}{4pt} and \renewcommand{\arraystretch}{1.1} for its tables
+    const tcs = /\\setlength\s*\{?\\tabcolsep\}?\s*\{\s*([\d.]+)\s*pt\s*\}/.exec(body);
+    const as = /\\renewcommand\s*\{?\\arraystretch\}?\s*\{\s*([\d.]+)\s*\}/.exec(body);
+    if (tcs) el.style.setProperty('--dn-tcs', tcs[1]);
+    if (as) el.style.setProperty('--dn-as', as[1]);
     return el;
 }
 
@@ -1235,19 +1260,24 @@ function renderTabular(src, state, editable) {
         table.classList.add('dn-tabedit');
         Object.assign(table.dataset, { env: t.env, pre: t.pre, spec: t.spec, tail: t.tail, indent: t.indent, closeIndent: t.closeIndent });
     }
-    for (const row of t.rows) {
+    // p{1.9cm} columns: that wide
+    const widths = specTokens(t.spec).filter(x => x.column).map(x => { const m = /^[pmb]\{\s*([\d.]+)\s*(cm|mm|in|pt|em)\s*\}/.exec(x.text); return m ? +m[1] * { cm: 72.27 / 2.54, mm: 72.27 / 25.4, in: 72.27, pt: 1, em: 10 }[m[2]] : null; });
+    t.rows.forEach((row, k) => {
         const tr = d.createElement('tr');
-        if (/\\(hline|toprule|midrule)\b/.test(row.before)) tr.classList.add('dn-rule-above');
+        if (/\\(hline|toprule|midrule|cmidrule)\b/.test(row.before)) tr.classList.add('dn-rule-above');
+        if (t.rows[k + 1] && /\\(hline|toprule|midrule|cmidrule)\b/.test(t.rows[k + 1].before)) tr.classList.add('dn-before-rule');
         if (edit) { tr.dataset.before = row.before; tr.dataset.end = row.end; }
         row.cells.forEach((cell, n) => {
             const td = d.createElement('td');
             td.style.textAlign = aligns[n] || 'left';
+            // (WebKit counts a cell's padding, \tabcolsep each side, in its width)
+            if (widths[n]) td.style.width = 'calc(var(--pt, 1.4px) * (' + widths[n].toFixed(2) + ' + 2 * var(--dn-tcs, 6)))';
             if (edit) td.contentEditable = 'true';
             appendInline(td, parseInline(cell), state);
             tr.appendChild(td);
         });
         table.appendChild(tr);
-    }
+    });
     if (/\\(hline|bottomrule|midrule)\b/.test(t.tail) && table.lastChild) table.lastChild.classList.add('dn-rule');
     return table;
 }
@@ -1438,6 +1468,7 @@ function atom(n, state) {
     case 'symbol': el.textContent = n.text; break;
     case 'today': el.textContent = today(); break;
     case 'ref': el.dataset.key = n.key; el.dataset.cmd = n.cmd; el.textContent = '??'; el.title = n.src; break;
+    case 'hyperref': el.dataset.key = n.key; el.title = n.src; appendInline(el, n.c, state); break;
     case 'cite':
         el.dataset.keys = n.key;
         el.dataset.cmd = commandAt(n.src, 0).name;
@@ -1534,8 +1565,32 @@ function mathOf(src) {
 }
 
 /** Section, equation, figure and table numbers, and the \refs to them. */
+const LEVEL_OF = { chapter: 1, section: 2, subsection: 3, subsubsection: 4 };
+const COUNTER_OF = { 1: 'chapter', 2: 'section', 3: 'subsection', 4: 'subsubsection' };
+
+/** A heading's number as \the<counter> shows it, when the class or the document says how; else null. */
+function counterText(name, counters, sec, appendix, depth) {
+    const parent = { subsection: 'section', subsubsection: 'subsection' }[name];
+    let t = counters[name];
+    if (t === undefined) {
+        // only a heading under one that is set its own way
+        if (!parent || (depth || 0) > 4) return null;
+        const up = counterText(parent, counters, sec, appendix, (depth || 0) + 1);
+        if (up === null) return null;
+        t = '\\the' + parent + '.\\arabic{' + name + '}';
+    }
+    const value = c => sec[LEVEL_OF[c]] || 0;
+    const roman = n => { let s = ''; for (const [v, r] of [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'], [100, 'c'], [90, 'xc'], [50, 'l'], [40, 'xl'], [10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']]) while (n >= v) { s += r; n -= v; } return s; };
+    const show = (how, n) => how === 'Alph' ? String.fromCharCode(64 + n) : how === 'alph' ? String.fromCharCode(96 + n) : how === 'roman' ? roman(n) : how === 'Roman' ? roman(n).toUpperCase() : String(n);
+    return t.replace(/\\the([a-z]+)/g, (m, c) => LEVEL_OF[c] ? (counterText(c, counters, sec, appendix, (depth || 0) + 1) ?? (c === 'section' && appendix ? show('Alph', value(c)) : String(value(c)))) : m)
+        .replace(/\\(arabic|Alph|alph|roman|Roman)\s*\{([a-z]+)\}/g, (m, how, c) => show(how, value(c)))
+        .replace(/\\@(arabic|Alph|alph|roman|Roman)\s*\\c@([a-z]+)/g, (m, how, c) => show(how, value(c)))
+        .replace(/[{}]/g, '').trim();
+}
+
 function number(rootEl) {
     const st = rootEl._dnState;
+    const counters = Object.assign({}, rootEl._dnCounters || {});
     const sec = [0, 0, 0, 0, 0, 0, 0];
     let eq = 0, fig = 0, tab = 0, fn = 0, appendix = false;
     const thm = {};
@@ -1543,7 +1598,16 @@ function number(rootEl) {
     const walk = rootEl.querySelectorAll('h1,h2,h3,h4,h5,h6,.dn-math,.dn-float,.dn-footnote-mark,.dn-label,.dn-command,.dn-thm-head');
     let last = '';
     for (const el of walk) {
-        if (el.classList.contains('dn-command')) { if (/^\\appendix\b/.test(el.dataset.tex || '')) { appendix = true; sec[2] = 0; } continue; }
+        if (el.classList.contains('dn-command')) {
+            const tex = el.dataset.tex || '';
+            if (/^\\appendix\b/.test(tex)) { appendix = true; sec[2] = 0; }
+            // \renewcommand{\thesubsection}{M\arabic{subsection}} and \setcounter{subsection}{0} in the text
+            const fm = /^\\renewcommand\*?\s*\{?\\the(part|chapter|section|subsection|subsubsection)\}?\s*\{([\s\S]*)\}\s*$/.exec(tex.trim());
+            if (fm) counters[fm[1]] = fm[2];
+            const sc = /^\\setcounter\s*\{(chapter|section|subsection|subsubsection)\}\s*\{(\d+)\}/.exec(tex.trim());
+            if (sc) sec[LEVEL_OF[sc[1]]] = +sc[2];
+            continue;
+        }
         if (/^H[1-6]$/.test(el.tagName)) {
             if (el.classList.contains('dn-references-title')) continue;
             const level = { H1: 1, H2: 2, H3: 3, H4: 4, H5: 5, H6: 6 }[el.tagName];
@@ -1553,7 +1617,7 @@ function number(rootEl) {
                 for (let k = level + 1; k < sec.length; k++) sec[k] = 0;
                 const top = appendix ? String.fromCharCode(64 + sec[2]) : String(sec[2]);
                 const parts = level === 1 ? [String(sec[1])] : [top].concat(sec.slice(3, level + 1).map(String));
-                el.dataset.num = parts.join('.');
+                el.dataset.num = counterText(COUNTER_OF[level], counters, sec, appendix) ?? parts.join('.');
                 last = el.dataset.num;
             }
             if (el.dataset.label) labels[el.dataset.label] = el.dataset.num;
@@ -1590,8 +1654,10 @@ function number(rootEl) {
         if (el.classList.contains('dn-footnote-mark')) { el.textContent = String(++fn); continue; }
         if (el.classList.contains('dn-label') && el.dataset.key) labels[el.dataset.key] = last;
     }
+    // labels of another document (xr's \externaldocument), from its .aux
+    const external = rootEl._dnExternal || {};
     for (const r of rootEl.querySelectorAll('.dn-ref')) {
-        const n = labels[r.dataset.key];
+        const n = labels[r.dataset.key] !== undefined ? labels[r.dataset.key] : external[r.dataset.key];
         r.textContent = n === undefined ? '??' : (r.dataset.cmd === 'eqref' ? '(' + n + ')' : n);
         r.classList.toggle('dn-unresolved', n === undefined);
     }
@@ -1632,7 +1698,31 @@ function citations(rootEl, st) {
             });
             c.textContent = /^(citet|textcite|Citet|citeauthor|citealt|citealp|citeyear)$/.test(cmd) ? parts.join('; ') : '(' + parts.join('; ') + ')';
         } else {
-            c.textContent = '[' + keys.map(k => num[k] || '?').join(', ') + ']';
+            // natbib: (1) by default, [1] with [square]; sorted and 1–3 with sort&compress; \citet is "Who et al. (1)"
+            const open = style.open || '[', close = style.close || ']', cmd = c.dataset.cmd || 'cite', d = c.ownerDocument;
+            const n = text => { const s = d.createElement('span'); s.className = 'dn-cite-n'; s.textContent = text; return s; };
+            let nums = keys.map(k => num[k] || '?');
+            if (style.sort) nums.sort((a, b) => (+a || 1e9) - (+b || 1e9));
+            const runs = [];
+            for (const x of nums) {
+                const last = runs[runs.length - 1];
+                if (style.compress && last && +x && +x === +last[1] + 1) last[1] = x; else runs.push([x, x]);
+            }
+            const list = runs.flatMap((r, k) => {
+                const sepr = k ? [', '] : [];
+                if (r[0] === r[1]) return sepr.concat([n(r[0])]);
+                return sepr.concat([n(r[0] + (+r[1] === +r[0] + 1 ? ', ' : '\u2013') + r[1])]);
+            });
+            if (style.natbib && /^(citet|Citet|textcite|citeauthor|Citeauthor)$/.test(cmd)) {
+                const parts = [];
+                keys.forEach((k, j) => {
+                    if (j) parts.push(', ');
+                    parts.push(bib[k] ? authorShort(bib[k].fields) : '?');
+                    if (!/author/.test(cmd)) parts.push(' ' + open, n(num[k] || '?'), close);
+                });
+                c.replaceChildren(...parts);
+            } else if (style.natbib && /^(citealp|citealt|citenum)$/.test(cmd)) c.replaceChildren(...list);
+            else c.replaceChildren(open, ...list, close);
         }
         c.title = keys.map(k => bib[k] ? referenceText(bib[k]) : items[k] ? items[k].li.textContent : k + ' (not found)').join('\n');
     }
@@ -1849,6 +1939,8 @@ const WRAPS = { B: 'textbf', STRONG: 'textbf', I: 'textit', EM: 'emph', U: 'unde
 function inlineNode(n, state, ctx) {
     if (n.nodeType === 3) return escapeText(n.data, ctx);
     if (n.nodeType !== 1) return '';
+    // the page's own marks (a page break inside a paragraph) aren't the document's
+    if (n.classList && n.classList.contains('dn-chrome')) return '';
     const tag = n.tagName;
     if (n.dataset && n.dataset.tex !== undefined && n.dataset.kind) { ctx.prev = 'x'; return n.dataset.tex; }
     if (tag === 'BR') { ctx.prev = ' '; return (n.dataset && n.dataset.tex) || '\\\\\n'; }

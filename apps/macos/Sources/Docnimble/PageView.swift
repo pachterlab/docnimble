@@ -57,14 +57,24 @@ final class PageView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
     func load(_ project: Project, me: [String: String], keep: Bool = false) {
         let folder = project.root
         let base = folder.absoluteString.hasSuffix("/") ? folder.absoluteString : folder.absoluteString + "/"
-        let opts: [String: Any] = ["base": base, "keep": keep, "path": project.main, "files": project.texFiles,
+        var opts: [String: Any] = ["base": base, "keep": keep, "path": project.main, "files": project.texFiles,
                                    "bibs": project.bibFiles, "classes": project.styleFiles, "me": me, "zoom": DocumentController.pageZoom,
-                                   "outside": DocumentController.suggestsOutsideEdits]
+                                   "outside": DocumentController.suggestsOutsideEdits, "aux": project.externalAux]
+        // the layout TeX reports for this preamble: now when known, else as soon as TeX has said (TeXLayout)
+        let measured = TeXLayout.shared.cached(project)
+        if let measured { opts["measured"] = measured }
         let tex = project.buffers[project.main]?.text ?? ""
         whenReady { [weak self] in
             guard let self else { return }
             self.web.callAsyncJavaScript("DN.load(tex, opts)", arguments: ["tex": tex, "opts": opts], in: nil, in: .page) { r in
                 if case .failure(let e) = r { NSLog("load: \(e)") }
+            }
+        }
+        if measured == nil {
+            TeXLayout.shared.measure(project) { [weak self] m in
+                self?.whenReady { [weak self] in
+                    self?.web.callAsyncJavaScript("DN.setLayout(m)", arguments: ["m": m], in: nil, in: .page) { _ in }
+                }
             }
         }
     }

@@ -242,6 +242,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Zoom Out", #selector(DocumentController.zoomOut(_:)), "-"),
             item("Actual Size", #selector(DocumentController.actualSize(_:)), "0"),
             .separator(),
+            item("Hide Source", #selector(DocumentController.toggleSourcePane(_:)), "1", [.command, .control]),
+            item("Hide Page Pane", #selector(DocumentController.togglePagePane(_:)), "2", [.command, .control]),
             item("Toggle Sidebar", #selector(DocumentController.toggleSidebar(_:)), "s", [.command, .control]),
             item("Toggle Terminal", #selector(DocumentController.toggleTerminal(_:)), "`", [.control]),
             item("Show Messages", #selector(DocumentController.showMessages(_:)), "m", [.command, .control]),

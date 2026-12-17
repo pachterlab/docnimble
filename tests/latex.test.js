@@ -319,3 +319,54 @@ test('a place in the source is found on the page: the words after it, else befor
     // the end of the block: after its last words
     assert.equal(L.pageOffsetAt(text, src, src.length), text.length);
 });
+
+test("the page's breaks inside a paragraph are not the document's: it saves as it was", () => {
+    const tex = '\\documentclass{article}\n\\begin{document}\nOne two three four five six seven.\n\nNext.\n\\end{document}\n';
+    const p = page(tex);
+    const para = p.root.querySelector('p');
+    const t = para.firstChild;
+    const rest = t.splitText(8);
+    for (const cls of ['dn-hyph', 'dn-endfill']) { const s = p.root.ownerDocument.createElement('span'); s.className = 'dn-chrome ' + cls; para.insertBefore(s, rest); }
+    const gap = p.root.ownerDocument.createElement('div'); gap.className = 'dn-chrome dn-pagegap'; para.insertBefore(gap, rest);
+    para.classList.add('dn-broken');
+    assert.equal(L.serialize(p.root, p.state), tex);
+});
+
+test('\\hyperref[label]{text} shows its text and is kept as written', () => {
+    const tex = '\\documentclass{article}\n\\begin{document}\nSee (\\hyperref[sec:m]{Methods, \\emph{Pairs}}) here.\n\\end{document}\n';
+    const p = page(tex);
+    const h = p.root.querySelector('.dn-hyperref');
+    assert.equal(h.textContent, 'Methods, Pairs');
+    assert.equal(L.serialize(p.root, p.state), tex);
+});
+
+test('headings numbered as \\renewcommand{\\thesubsection} says, in the text too', () => {
+    const tex = '\\documentclass{article}\n\\begin{document}\n\\section*{Results}\n\\subsection{A}\n\\subsubsection{B}\n' +
+        '\\section*{Methods}\n\\setcounter{subsection}{0}\n\\renewcommand{\\thesubsection}{M\\arabic{subsection}}\n\\subsection{C}\n\\label{sec:c}\nSee \\ref{sec:c}.\n\\end{document}\n';
+    const dom = new JSDOM('<!doctype html><div id="page"></div>');
+    const root = dom.window.document.getElementById('page');
+    root._dnCounters = { subsection: '\\arabic{subsection}' };
+    const state = L.render(L.parse(tex), root, { katex });
+    const nums = Array.from(root.querySelectorAll('h3, h4')).map(h => h.dataset.num);
+    assert.deepEqual(nums, ['1', '1.1', 'M1']);
+    assert.equal(root.querySelector('.dn-ref').textContent, 'M1');
+    assert.ok(root.querySelector('.dn-silent'), 'a command that prints nothing is marked so');
+    assert.equal(L.serialize(root, state), tex);
+});
+
+test("natbib's citations: round, sorted and compressed, and \\citet with the authors", () => {
+    const bib = '@article{a, author={Ann Smith and Bo Lee and C. Wu}, title={T}, year={2020}}\n@article{b, author={D. Ng}, title={U}, year={2021}}\n@article{c, author={E. Fox}, title={V}, year={2022}}\n';
+    const tex = '\\documentclass{article}\n\\usepackage[numbers,sort&compress,round]{natbib}\n\\begin{document}\nX \\citep{a}, \\citep{c,a,b}, \\citet{a}.\n\\bibliography{refs}\n\\end{document}\n';
+    const p = page(tex, { bibs: { 'refs.bib': bib } });
+    const cites = Array.from(p.root.querySelectorAll('.dn-cite')).map(c => c.textContent);
+    assert.deepEqual(cites, ['(1)', '(1\u20133)', 'Smith et al. (1)']);
+    assert.equal(L.serialize(p.root, p.state), tex);
+});
+
+test('a p{2cm} column is that wide, and the affiliations after the authors have a span of their own', () => {
+    const tex = '\\documentclass{article}\n\\author{A\\textsuperscript{1}\\\\\n\\textsuperscript{1}Place}\n\\begin{document}\n\\maketitle\n\\begin{tabular}{>{\\raggedright\\arraybackslash}p{2cm}l}\na & b \\\\\n\\end{tabular}\n\\end{document}\n';
+    const p = page(tex);
+    assert.match(p.root.querySelector('td').getAttribute('style'), /56\.91/);
+    assert.equal(p.root.querySelector('.dn-author .dn-affil').textContent.trim(), '1Place');
+    assert.equal(L.serialize(p.root, p.state), tex);
+});

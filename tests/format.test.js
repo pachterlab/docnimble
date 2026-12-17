@@ -112,7 +112,7 @@ const BIORXIV = String.raw`
 test("a project's own class: bioRxiv's", () => {
     const f = F.formatOf('\\documentclass[times,twoside]{biorxiv}\n\\title{T}\n', { biorxiv: BIORXIV });
     assert.equal(f.columns, 2, 'the class sets \\twocolumn');
-    near(f.paper[0], 8.125 * 72.27, 'the layout is the page');
+    near(f.paper[0], 8.5 * 72.27, 'the paper is letter, with the layout on it');
     near(f.left, 38.5, 'left');
     near(f.textwidth, 8.125 * 72.27 - 38.5 - 43, 'text');
     near(f.columnsep, 7 * 72.27 / 25.4, 'columnsep');
@@ -136,7 +136,7 @@ test('the preamble overrides its class, and the stylesheet is drawn from the for
     const f = F.formatOf('\\documentclass[onecolumn]{biorxiv}\n\\setlength{\\parindent}{12pt}\n', { biorxiv: BIORXIV });
     assert.equal(f.parindent, 12);
     const css = F.formatCss(f);
-    assert.match(css, /#page\.dn-format \{ width: calc\(var\(--pt\) \* 587\.19\)/);
+    assert.match(css, /#page\.dn-format \{ width: calc\(var\(--pt\) \* 614\.29\)/);
     assert.match(css, /#page\.dn-format h3 \{[^}]*display: inline/);
     assert.match(css, /#page\.dn-format :is\(p, ul, ol, div, figure, blockquote\):has\(\+ h3\)/, 'selector lists keep their parentheses');
     assert.match(css, /\.dn-abstract-title \{ display: none \}/);
@@ -156,4 +156,39 @@ test('lengths', () => {
     near(F.dim('7mm'), 19.92);
     near(F.dim('0.5\\paperwidth', 600), 300);
     assert.equal(F.dim('wide'), null);
+});
+
+test("a class's own lengths after geometry win, the layout sits on the paper, and the head and foot", () => {
+    const cls = BIORXIV.replace('\\RequirePackage[twoside,letterpaper,includeheadfoot,layoutsize={8.125in,10.875in},',
+        '\\RequirePackage[twoside,letterpaper,includeheadfoot,layoutsize={8.125in,10.875in},layouthoffset=0.1875in,layoutvoffset=0.0625in,headheight=0pt,headsep=10pt,footskip=25pt,') +
+        '\\textheight 243mm\n\\topmargin -16.0mm\n\\headsep 6.3mm\n\\headheight 12pt\n\\footskip 10mm\n' +
+        '\\floatsep 12pt plus 2pt minus 2pt \\dblfloatsep 12pt plus 2pt minus 2pt\n' +
+        '\\RequirePackage{fancyhdr}\n\\pagestyle{fancy}\n\\def\\cBio{bio | \\thepage}\n\\lfoot[\\thepage]{A}\n\\rfoot[B]{\\cBio}\n\\cfoot{}\n' +
+        '\\renewcommand{\\headrulewidth}{0pt}\n\\fancypagestyle{plain}{\n\\fancyhf{}\n\\fancyfoot[RO]{\\aBio}}\n';
+    const f = F.formatOf('\\documentclass{biorxiv}\n\\renewcommand{\\dbltopfraction}{0.9}\n\\setcounter{dbltopnumber}{3}\n\\setlength{\\dblfloatsep}{24pt plus 2pt}\n', { biorxiv: cls });
+    near(f.textheight, 243 * 72.27 / 25.4, 'textheight');
+    near(f.top, 72.27 - 16 * 72.27 / 25.4 + 12 + 6.3 * 72.27 / 25.4, 'text top on the paper');
+    near(f.left, 38.5 + 0.1875 * 72.27, 'left on the paper');
+    near(f.footskip, 10 * 72.27 / 25.4, 'footskip');
+    assert.deepEqual([f.floats.dbltop, f.floats.dbltopnumber, f.floats.dblfloatsep, f.floats.floatsep], [0.9, 3, 24, 12]);
+    assert.equal(f.pagestyle, 'fancy');
+    assert.deepEqual(f.styles.fancy.foot, { LO: 'A', LE: '\\thepage', RO: '\\cBio', RE: 'B', CO: '', CE: '' });
+    assert.equal(f.styles.fancy.headrule, 0);
+    const filled = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v));
+    assert.deepEqual(filled(f.styles.plain.foot), { RO: '\\aBio' });
+    assert.deepEqual(filled(f.styles.plain.head), {});
+    assert.equal(f.titlestyle, 'plain');
+    assert.deepEqual([f.affil.family, f.affil.size, f.affil.bold], ['sans', 7, false]);
+});
+
+test('what TeX reports wins', () => {
+    const f = F.formatOf('\\documentclass{article}\n', {}, { pagewidth: '614.295', pageheight: '794.97', textwidth: '400', textheight: '600',
+        oddsidemargin: '10', evensidemargin: '30', topmargin: '-20', headheight: '12', headsep: '18', footskip: '28', hoffset: '0', voffset: '0',
+        twocolumn: '1', columnsep: '20', size: '10', baselineskip: '12', parindent: '0', parskip: '0', 'float.dbltop': '0.9', rm: 'ptm', sf: 'phv', family: 'ptm' });
+    assert.equal(f.columns, 2);
+    near(f.left, 82.27); near(f.evenLeft, 102.27); near(f.top, 72.27 - 20 + 30);
+    near(f.bottom, 794.97 - f.top - 600);
+    assert.equal(f.floats.dbltop, 0.9);
+    assert.equal(f.fonts.serif, 'Times');
+    near(f.colwidth, 190);
 });

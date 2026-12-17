@@ -49,6 +49,23 @@ const SIZES = {
 };
 // \baselineskip over the size, for each base size
 const LEADING = { 8: 9.5 / 8, 9: 10.5 / 9, 10: 1.2, 11: 13.6 / 10.95, 12: 14.5 / 12 };
+// each size's \baselineskip (size10.clo, size11.clo, size12.clo): [size, skip]
+const SKIPS = {
+    10: [[5, 6], [7, 8], [8, 9.5], [9, 11], [10, 12], [12, 14], [14.4, 18], [17.28, 22], [20.74, 25], [24.88, 30]],
+    11: [[6, 7], [8, 9.5], [9, 11], [10, 12], [10.95, 13.6], [12, 14], [14.4, 18], [17.28, 22], [20.74, 25], [24.88, 30]],
+    12: [[6, 7], [8, 9.5], [10, 12], [10.95, 13.6], [12, 14.5], [14.4, 18], [17.28, 22], [20.74, 25], [24.88, 30]],
+};
+
+/** The \baselineskip LaTeX gives a size (\small's in a 10pt document is 11pt). */
+function skipOf(f, size) {
+    if (Math.abs(size - f.size) < 0.01) return f.size * f.lead;
+    const row = (SKIPS[f.size] || SKIPS[10]).find(r => Math.abs(r[0] - size) < 0.01);
+    return row ? row[1] : 1.2 * size;
+}
+
+/** A line height of `skip` points, in whole pixels: WebKit sets lines in columns a whole pixel apart (rounding
+ *  down), so the page asks for the nearest whole pixel itself, the same in its columns and where it measures. */
+const lineHeight = skip => 'line-height: round(nearest, calc(var(--pt) * ' + (+skip).toFixed(3) + '), 1px)';
 
 // the typefaces font packages choose: [family, Mac font shown for it]
 const SERIF_PACKAGES = {
@@ -236,7 +253,23 @@ function articleFormat(size) {
         caption: { size: s.normalsize, label: { }, sep: ': ', figure: 'Figure', table: 'Table' },
         bib: { size: s.normalsize },
         known: false,
+        // the space above and below the text for the running head and foot (size10.clo)
+        headheight: 12, headsep: 25, footskip: 30,
+        // the part of the paper the page is laid out on (geometry's layout), and where it sits on the paper
+        layout: null, offset: [0, 0],
+        // lengths a class sets itself (\textheight 243mm), which win over geometry's when they come after it
+        raw: {},
+        floats: floatDefaults(),
+        // fancyhdr's page styles: the running heads and feet
+        styles: { plain: { foot: { CE: '\\thepage', CO: '\\thepage' }, head: {} }, empty: { foot: {}, head: {} } },
+        pagestyle: 'plain', titlestyle: 'plain',
     };
+}
+
+/** LaTeX's float placement parameters, as the standard classes set them. */
+function floatDefaults() {
+    return { top: 0.7, bottom: 0.3, text: 0.2, page: 0.5, dbltop: 0.7, dblpage: 0.5, topnumber: 2, bottomnumber: 1, totalnumber: 3,
+        dbltopnumber: 2, floatsep: 12, textfloatsep: 20, intextsep: 12, dblfloatsep: 12, dbltextfloatsep: 20, fpsep: 8, dblfpsep: 8 };
 }
 
 // Classes from TeX Live, by what they set (their own .cls is not in the project to read).
@@ -356,7 +389,7 @@ const NOT_PAGES = new Set(['beamer', 'letter', 'standalone', 'tikzposter', 'a0po
 
 /** The format of a document: its class (and options) and preamble, with the project's own class and style files.
  *  Returns null for slides, letters and posters. */
-function formatOf(pre, classes) {
+function formatOf(pre, classes, measured) {
     classes = classes || {};
     const p = stripComments(pre || '');
     const dc = /\\documentclass\s*(?:\[([^\]]*)\])?\s*\{([^}]+)\}/.exec(p);
@@ -399,6 +432,9 @@ function formatOf(pre, classes) {
     if (opts.onecolumn && !opts.twocolumn) f.columns = 1;
     if (docOpts.twocolumn) f.columns = 2;
     layout(f);
+    f.macros = macros;
+    f.pre = p;
+    if (measured) applyMeasured(f, measured);
     return f;
 }
 
@@ -418,23 +454,75 @@ function read(f, t, macros, isClass) {
             if (n === 'geometry') geometry(f, options(pk.opts));
             if (n === 'caption' || n === 'subcaption') caption(f, options(pk.opts), macros);
             if (n === 'parskip') { f.parindent = 0; f.parskip = 0.5; }
+            if (n === 'natbib') f.natbib = pk.opts || '';
+            if (n === 'hyperref') hyper(f, options(pk.opts));
             if (n === 'cmbright') f.fonts.body = 'sans';
             if (n === 'fullpage') { f.textwidth = f.paper[0] - 2 * 72.27; f.left = 72.27; f.top = 72.27; f.bottom = 72.27; }
         }
     } });
     at(/\\geometry\s*\{/g, (m, end) => geometry(f, options(group(t, end - 1).inner)));
     at(/\\newgeometry\s*\{/g, (m, end) => geometry(f, options(group(t, end - 1).inner)));
+    at(/\\hypersetup\s*\{/g, (m, end) => hyper(f, options(group(t, end - 1).inner)));
     at(/\\captionsetup\*?\s*(?:\[[^\]]*\])?\s*\{/g, (m, end) => caption(f, options(group(t, end - 1).inner), macros));
     // \setlength{\columnsep}{7mm}, \columnsep 7mm, \parindent=0pt
-    at(/(?:\\setlength\s*\{?\s*)?\\(columnsep|parindent|parskip|textwidth|oddsidemargin|evensidemargin)\s*\}?\s*(=\s*)?(\{[^}]*\}|-?[\d.]+\s*[a-z]{2}|\\z@)/g, m => {
+    at(/(?:\\setlength\s*\{?\s*)?\\(columnsep|parindent|parskip|textwidth|oddsidemargin|evensidemargin|textheight|topmargin|headheight|headsep|footskip|floatsep|textfloatsep|intextsep|dblfloatsep|dbltextfloatsep)\s*\}?\s*(=\s*)?(\{[^}]*\}|-?[\d.]+\s*[a-z]{2}|\\z@)/g, m => {
         if (insideDefinition(t, m.index)) return;
-        const v = m[3] === '\\z@' ? 0 : dim(m[3].replace(/[{}]/g, ''), f.textwidth || null);
+        let v = m[3] === '\\z@' ? 0 : dim(m[3].replace(/[{}]/g, ''), f.textwidth || null);
         if (v === null) return;
+        // \addtolength adds to what the length was
+        const add = /\\addtolength\s*\{?\s*$/.test(t.slice(Math.max(0, m.index - 20), m.index));
+        if (m[1] in f.floats) { f.floats[m[1]] = v + (add ? f.floats[m[1]] : 0); return; }
+        if (/^(textheight|topmargin)$/.test(m[1])) { f.raw[m[1]] = v + (add ? (f.raw[m[1]] || 0) : 0); return; }
+        if (/^(headheight|headsep|footskip)$/.test(m[1])) { f[m[1]] = v + (add ? f[m[1]] : 0); return; }
+        if (add) return;
         if (m[1] === 'columnsep') f.columnsep = v;
         else if (m[1] === 'parindent') f.parindent = v;
         else if (m[1] === 'parskip') f.parskip = v / (f.size || 10);
         else if (m[1] === 'textwidth') f.textwidth = v;
         else if (m[1] === 'oddsidemargin') f.oddside = v;
+    });
+    // where floats may go: \renewcommand{\dbltopfraction}{0.9}, \setcounter{dbltopnumber}{2}
+    const FRACTION = { top: 'top', bottom: 'bottom', text: 'text', floatpage: 'page', dbltop: 'dbltop', dblfloatpage: 'dblpage' };
+    at(/\\(?:renewcommand\*?\s*\{?\\|def\\)(top|bottom|text|floatpage|dbltop|dblfloatpage)fraction\}?\s*\{([\d.]+)\}/g, m => {
+        if (!insideDefinition(t, m.index)) f.floats[FRACTION[m[1]]] = parseFloat(m[2]);
+    });
+    at(/\\setcounter\s*\{(top|bottom|total|dbltop)number\}\s*\{(\d+)\}/g, m => {
+        if (!insideDefinition(t, m.index)) f.floats[m[1] + 'number'] = +m[2];
+    });
+    // the running heads and feet: \pagestyle, fancyhdr's \fancyhead and \fancyfoot (and \lhead...), \fancypagestyle
+    const styleBodies = [];
+    at(/\\fancypagestyle\s*\{([^}]*)\}\s*\{/g, (m, end) => {
+        const g = group(t, end - 1);
+        styleBodies.push([end, g.end]);
+        const st = copyStyle(f.styles.fancy || fancyDefault());
+        fancyCommands(st, g.inner);
+        f.styles[m[1].trim()] = st;
+    });
+    at(/\\(fancyhead|fancyfoot|fancyhf|lhead|chead|rhead|lfoot|cfoot|rfoot)\b/g, m => {
+        if (styleBodies.some(([a, b]) => m.index >= a && m.index < b) || insideDefinition(t, m.index)) return;
+        f.styles.fancy = f.styles.fancy || fancyDefault();
+        const r = /^\\[A-Za-z]+\s*(?:\[[^\]]*\]\s*)?(?:\{)/.exec(t.slice(m.index));
+        if (!r) return;
+        const g = group(t, m.index + r[0].length - 1);
+        fancyCommands(f.styles.fancy, t.slice(m.index, g.end));
+    });
+    at(/\\renewcommand\s*\{?\\(head|foot)rulewidth\}?\s*\{([^}]*)\}/g, m => {
+        if (styleBodies.some(([a, b]) => m.index >= a && m.index < b)) return;
+        f.styles.fancy = f.styles.fancy || fancyDefault();
+        f.styles.fancy[m[1] + 'rule'] = dim(m[2]) || 0;
+    });
+    at(/\\pagestyle\s*\{(\w+)\}/g, m => {
+        if (insideDefinition(t, m.index)) return;
+        f.pagestyle = m[1];
+        if (m[1] === 'fancy') f.styles.fancy = f.styles.fancy || fancyDefault();
+    });
+    // the marks the running heads show (fancyhdr's \leftmark and \rightmark): a class can turn one off
+    at(/\\(?:def|renewcommand\*?\s*\{?)\\(section|subsection)mark\}?\s*(?:#1|\[1\])\s*\{\s*(\\relax)?\s*\}/g, m => {
+        f.nomark = Object.assign({}, f.nomark, { [m[1]]: true });
+    });
+    at(/\\thispagestyle\s*\{(\w+)\}/g, m => {
+        // in \maketitle: the style of the title's page
+        if (/\\maketitle/.test(t.slice(Math.max(0, m.index - 800), m.index))) f.titlestyle = m[1];
     });
     // columns: a class that sets \twocolumn for the whole document, or \onecolumn
     at(/\\(twocolumn|onecolumn)\b(?!\s*\[)/g, m => {
@@ -443,6 +531,11 @@ function read(f, t, macros, isClass) {
         if (/\\if@\w*twocolumn\s*$/.test(before.trim()) || /\\(def|newcommand|renewcommand)[^\n]*$/.test(before)) return;
         if (isClass && insideDefinition(t, m.index)) return;
         f.columns = m[1] === 'twocolumn' ? 2 : 1;
+    });
+    // how counters are shown: \renewcommand{\thesubsection}{\arabic{subsection}}
+    at(/\\renewcommand\*?\s*\{?\\the(part|chapter|section|subsection|subsubsection|figure|table|equation)\}?\s*\{/g, (m, end) => {
+        if (insideDefinition(t, m.index)) return;
+        f.counters = Object.assign({}, f.counters, { [m[1]]: group(t, end - 1).inner });
     });
     // the body in sans serif, the line spacing
     at(/\\renewcommand\s*\{?\\familydefault\}?\s*\{\\(sfdefault|rmdefault|ttdefault)\}/g, m => { f.fonts.body = m[1] === 'sfdefault' ? 'sans' : m[1] === 'ttdefault' ? 'mono' : 'serif'; });
@@ -497,6 +590,9 @@ function read(f, t, macros, isClass) {
     at(/\\renewcommand\*?\s*\{?\\Authfont\}?\s*\{/g, (m, end) => {
         f.authfont = style(fontOf(group(t, end - 1).inner, S(), macros));
     });
+    at(/\\renewcommand\*?\s*\{?\\Affilfont\}?\s*\{/g, (m, end) => {
+        f.affil = style(fontOf(group(t, end - 1).inner, S(), macros));
+    });
 
     // the abstract and the keywords: \def\abstract{...} or \renewenvironment{abstract}{...}{...}
     at(/\\def\\(abstract|keywords)\s*\{|\\(?:re)?newenvironment\s*\{(abstract|keywords)\}\s*(?:\[[^\]]*\])?\s*\{/g, (m, end) => {
@@ -508,6 +604,8 @@ function read(f, t, macros, isClass) {
             st, shows ? { headingStyle: { bold: true, size: st.size, align: /\\centering|center/.test(code) ? 'center' : undefined } } : {});
         else f.keywords = Object.assign({ heading: shows }, st);
     });
+    at(/\\renewcommand\*?\s*\{?\\bibsection\}?\s*\{\s*\}/g, () => { f.bib = Object.assign({}, f.bib, { heading: false }); });
+    at(/\\setlength\s*\{?\\bibsep\}?\s*\{([^}]*)\}/g, m => { const v = dim(m[1]); if (v !== null) f.bibsep = v; });
     // the references' font (natbib's \bibfont)
     at(/\\renewcommand\*?\s*\{?\\bibfont\}?\s*\{/g, (m, end) => { f.bib = Object.assign({}, f.bib, style(fontOf(group(t, end - 1).inner, S(), macros))); });
     at(/\\renewcommand\*?\s*\{?\\(figurename|tablename)\}?\s*\{([^}]*)\}/g, m => { f.caption[m[1] === 'figurename' ? 'figure' : 'table'] = m[2]; });
@@ -521,6 +619,88 @@ function read(f, t, macros, isClass) {
 }
 
 /** Whether offset i of a class file is inside a macro's definition (its braces), not at the top. */
+// --- running heads and feet (fancyhdr) ---------------------------------------------------------------------------
+
+/** fancyhdr's own style before a document changes it: the marks in the head, the page's number in the foot. */
+function fancyDefault() {
+    return { head: { LE: '\\slshape\\rightmark', RO: '\\slshape\\rightmark', LO: '\\slshape\\leftmark', RE: '\\slshape\\leftmark' },
+        foot: { CE: '\\thepage', CO: '\\thepage' }, headrule: 0.4, footrule: 0 };
+}
+
+function copyStyle(st) { return JSON.parse(JSON.stringify(st)); }
+
+/** Apply fancyhdr's commands in `s` to a page style: \fancyhead[LE,RO]{...}, \fancyfoot, \fancyhf, and the older
+ *  \lhead[even]{odd} ... \rfoot. A slot is its place (L, C, R) and the pages it is on (E even, O odd). */
+function fancyCommands(st, s) {
+    const re = /\\(fancyhead|fancyfoot|fancyhf|lhead|chead|rhead|lfoot|cfoot|rfoot)\b\s*/g;
+    let m;
+    while ((m = re.exec(s))) {
+        let i = re.lastIndex, opt = null;
+        if (s[i] === '[') { const e = s.indexOf(']', i); if (e < 0) break; opt = s.slice(i + 1, e); i = e + 1; while (/\s/.test(s[i])) i++; }
+        if (s[i] !== '{') continue;
+        const g = group(s, i);
+        re.lastIndex = g.end;
+        const body = g.inner.trim();
+        const short = /^([lcr])(head|foot)$/.exec(m[1]);
+        if (short) {
+            const pos = short[1].toUpperCase();
+            st[short[2]][pos + 'O'] = body;
+            st[short[2]][pos + 'E'] = opt !== null ? opt : body;
+            continue;
+        }
+        const parts = m[1] === 'fancyhead' ? ['head'] : m[1] === 'fancyfoot' ? ['foot'] : ['head', 'foot'];
+        for (const sel of opt === null ? [''] : opt.split(',').map(x => x.trim().toUpperCase())) {
+            const where = /[HF]/.test(sel) ? parts.filter(p => sel.includes(p[0].toUpperCase())) : parts;
+            const pos = /[LCR]/.test(sel) ? ['L', 'C', 'R'].filter(c => sel.includes(c)) : ['L', 'C', 'R'];
+            const pages = /[EO]/.test(sel) ? ['E', 'O'].filter(c => sel.includes(c)) : ['E', 'O'];
+            for (const w of where) for (const p of pos) for (const e of pages) st[w][p + e] = body;
+        }
+    }
+}
+
+// --- what TeX itself says ------------------------------------------------------------------------------------------
+
+// the Mac font shown for a font family of NFSS (\rmdefault, \sfdefault, \ttdefault)
+const NFSS = { ptm: 'Times', qtm: 'Times', ntxtlf: 'Times', ntxrm: 'Times', txr: 'Times', phv: 'Helvetica', qhv: 'Helvetica',
+    pcr: 'Courier', qcr: 'Courier', txtt: 'Courier', ppl: 'Palatino', qpl: 'Palatino', pplx: 'Palatino', pplj: 'Palatino', zpltlf: 'Palatino',
+    pnc: 'New Century Schoolbook', pbk: 'Bookman', qbk: 'Bookman', put: 'Utopia', bch: 'Charter', pag: 'Avant Garde',
+    lmr: '', cmr: '', lmss: '', cmss: '', lmtt: '', cmtt: '' };
+
+/** The layout as TeX reports it for this preamble (the app typesets a page of nothing to ask it, TeXLayout.swift):
+ *  lengths in points, the float parameters, the fonts. What TeX says wins over what was read from the files. */
+function applyMeasured(f, m) {
+    const n = k => (m[k] !== undefined && m[k] !== null && m[k] !== '' && !isNaN(+m[k])) ? +m[k] : null;
+    if (n('pagewidth') && n('pageheight')) f.paper = [n('pagewidth'), n('pageheight')];
+    if (n('textwidth')) f.textwidth = n('textwidth');
+    if (n('textheight')) f.textheight = n('textheight');
+    // geometry puts its layout's offset on the paper into the margins it sets
+    const inch = 72.27, h = n('hoffset') || 0, v = n('voffset') || 0;
+    if (n('oddsidemargin') !== null) f.left = inch + h + n('oddsidemargin');
+    if (n('evensidemargin') !== null) f.evenLeft = inch + h + n('evensidemargin');
+    for (const k of ['headheight', 'headsep', 'footskip']) if (n(k) !== null) f[k] = n(k);
+    if (n('topmargin') !== null) f.top = inch + v + n('topmargin') + f.headheight + f.headsep;
+    f.bottom = f.paper[1] - f.top - f.textheight;
+    f.right = Math.max(0, f.paper[0] - f.left - f.textwidth);
+    if (m.twocolumn !== undefined) f.columns = m.twocolumn === '1' ? 2 : 1;
+    if (m.twoside !== undefined) f.twoside = m.twoside === '1';
+    if (n('columnsep') !== null) f.columnsep = n('columnsep');
+    if (n('size')) f.size = n('size');
+    if (n('parindent') !== null) f.parindent = n('parindent');
+    if (n('parskip') !== null) f.parskip = n('parskip') / f.size;
+    if (n('baselineskip')) { f.lead = n('baselineskip') / f.size; f.stretch = 1; }
+    if (m.flushbottom !== undefined) f.flushbottom = m.flushbottom === '1';
+    for (const k of Object.keys(f.floats)) if (n('float.' + k) !== null) f.floats[k] = n('float.' + k);
+    for (const [k, which] of [['rm', 'serif'], ['sf', 'sans'], ['tt', 'mono']]) {
+        if (m[k] !== undefined && NFSS[m[k]] !== undefined && !f.fontspec) f.fonts[which] = NFSS[m[k]];
+    }
+    if (m.family && m.family === m.sf) f.fonts.body = 'sans';
+    else if (m.family && m.family === m.rm) f.fonts.body = 'serif';
+    if (n('sfscale')) f.fonts.sansScale = n('sfscale') !== 1 ? n('sfscale') : undefined;
+    f.colwidth = f.columns === 2 ? (f.textwidth - f.columnsep) / 2 : f.textwidth;
+    f.measured = true;
+    return f;
+}
+
 function insideDefinition(t, i) {
     let depth = 0;
     for (let k = 0; k < i; k++) {
@@ -540,6 +720,10 @@ function heading(f, name, code, runin, macros, sizes, rest) {
     if (rest && rest.length >= 3) {
         // {label}{sep}{before-code}: a label of {} shows no number; "#1. " ends a run-in heading with a full stop
         if (!rest[0].trim()) h.nonum = true;
+        // "\thesubsection." : the number with a full stop after it, then the space given
+        const after = /\\the[A-Za-z]+\s*(.*)$/.exec(rest[0].trim());
+        if (after && after[1]) h.numSuffix = after[1].replace(/[{}]/g, '');
+        if (dim(rest[1]) !== null) h.numSep = dim(rest[1]);
         const text = rest[2] || '';
         if (/#1\s*\.\s*$/.test(text)) h.suffix = '. ';
         else if (/#1\s*:\s*$/.test(text)) h.suffix = ': ';
@@ -590,14 +774,27 @@ function geometry(f, o) {
     }
     if (o.paperwidth && dim(o.paperwidth)) f.paper[0] = dim(o.paperwidth);
     if (o.paperheight && dim(o.paperheight)) f.paper[1] = dim(o.paperheight);
-    // the layout: the part of the paper the page is set on (bioRxiv's class sets it smaller than the paper)
+    if (o.landscape) f.paper = [f.paper[1], f.paper[0]];
+    // the layout: the part of the paper the page is set on (bioRxiv's class sets it smaller than the paper), and
+    // where on the paper it is
+    f.layout = null;
     if (o.layoutsize) {
         const ls = o.layoutsize.split(',').map(x => dim(x));
-        if (ls[0] && ls[1]) f.paper = [ls[0], ls[1]];
+        if (ls[0] && ls[1]) f.layout = [ls[0], ls[1]];
     }
-    if (o.landscape) f.paper = [f.paper[1], f.paper[0]];
+    if (o.layoutwidth && dim(o.layoutwidth)) f.layout = [dim(o.layoutwidth), (f.layout || f.paper)[1]];
+    if (o.layoutheight && dim(o.layoutheight)) f.layout = [(f.layout || f.paper)[0], dim(o.layoutheight)];
+    f.offset = [dim(o.layouthoffset) || 0, dim(o.layoutvoffset) || 0];
+    if (o.layoutoffset) { const lo = o.layoutoffset.split(',').map(x => dim(x) || 0); f.offset = [lo[0], lo.length > 1 ? lo[1] : lo[0]]; }
     if (o.twoside) f.twoside = true;
-    const W = f.paper[0];
+    // geometry sets the lengths it is given, over what was set before it
+    f.raw = {};
+    for (const k of ['headheight', 'headsep', 'footskip']) if (o[k] !== undefined && dim(o[k]) !== null) f[k] = dim(o[k]);
+    if (o.includeheadfoot) { f.includehead = true; f.includefoot = true; }
+    if (o.includehead) f.includehead = true;
+    if (o.includefoot) f.includefoot = true;
+    if (o.includeall) { f.includehead = true; f.includefoot = true; }
+    const W = (f.layout || f.paper)[0];
     const m = dim(o.margin, W);
     const hm = o.hmargin ? o.hmargin.split(',').map(x => dim(x, W)) : [];
     const vm = o.vmargin ? o.vmargin.split(',').map(x => dim(x, W)) : [];
@@ -622,6 +819,15 @@ function geometry(f, o) {
     if (top !== null && top !== undefined) f.top = top;
     if (bottom !== null && bottom !== undefined) f.bottom = bottom;
     if (o.columnsep && dim(o.columnsep)) f.columnsep = dim(o.columnsep);
+    f.geometry = true;
+}
+
+/** hyperref's options: links in colour (colorlinks, and the colours), or not. */
+function hyper(f, o) {
+    f.hyper = f.hyper || { colorlinks: false, cite: 'green', link: 'red', url: 'magenta' };
+    if (o.colorlinks !== undefined) f.hyper.colorlinks = o.colorlinks !== 'false';
+    if (o.allcolors) { f.hyper.cite = f.hyper.link = f.hyper.url = o.allcolors; }
+    for (const k of ['cite', 'link', 'url']) if (o[k + 'color']) f.hyper[k] = o[k + 'color'];
 }
 
 /** caption's options: the font of captions and of their labels, the separator, the names. */
@@ -659,12 +865,27 @@ function layout(f) {
         const room = W - 2 * 72.27;
         f.textwidth = f.columns === 2 ? Math.min(room, 2 * one) : Math.min(room, one);
     }
-    if (f.left === null || f.left === undefined) f.left = (W - f.textwidth) / 2;
-    f.right = Math.max(0, W - f.left - f.textwidth);
+    const lay = f.layout || f.paper;
+    if (f.left === null || f.left === undefined) f.left = (lay[0] - f.textwidth) / 2;
     if (f.parindent === null || f.parindent === undefined) f.parindent = f.columns === 2 ? f.size : 1.5 * f.size;
-    f.textheight = f.paper[1] - f.top - f.bottom;
+    // the text's height: geometry's margins (the head and the foot inside them when it includes them), or the
+    // class's own \textheight and \topmargin when it sets them after geometry
+    let top = f.top, textheight = lay[1] - f.top - f.bottom;
+    if (f.geometry) {
+        if (f.includehead) { top += f.headheight + f.headsep; textheight -= f.headheight + f.headsep; }
+        if (f.includefoot) textheight -= f.footskip;
+    }
+    if (f.raw.textheight !== undefined) textheight = f.raw.textheight;
+    // on the paper: geometry's margins are from its layout's corner; a class's own \topmargin from the paper's
+    f.left += f.offset[0];
+    f.top = f.raw.topmargin !== undefined ? 72.27 + f.raw.topmargin + f.headheight + f.headsep : top + f.offset[1];
+    f.textheight = textheight;
+    f.bottom = f.paper[1] - f.top - f.textheight;
+    f.right = Math.max(0, f.paper[0] - f.left - f.textwidth);
     // authblk sets the authors in its own font, inside the group \@maketitle gives them
     if (f.authfont) f.author = Object.assign({}, f.author, f.authfont);
+    // two columns: LaTeX fills every column to its foot (\flushbottom)
+    if (f.flushbottom === undefined) f.flushbottom = f.columns === 2;
     f.colwidth = f.columns === 2 ? (f.textwidth - f.columnsep) / 2 : f.textwidth;
 }
 
@@ -696,7 +917,10 @@ function decls(f, st, shown) {
     const out = [];
     if (st.family) out.push('font-family: ' + family(f, st.family, shown));
     if (st.size) out.push('font-size: ' + px(st.size));
-    if (st.lead) out.push('line-height: ' + (st.lead * f.stretch).toFixed(3));
+    if (st.size || st.lead) {
+        const size = st.size || f.size;
+        out.push(lineHeight((st.lead ? st.lead * size : skipOf(f, size)) * f.stretch));
+    }
     if (st.bold !== undefined) out.push('font-weight: ' + (st.bold ? 'bold' : 'normal'));
     if (st.italic !== undefined) out.push('font-style: ' + (st.italic ? 'italic' : 'normal'));
     if (st.caps !== undefined) out.push('font-variant: ' + (st.caps ? 'small-caps' : 'normal'));
@@ -732,10 +956,20 @@ function formatCss(f, shown) {
     const lead = (f.lead * f.stretch).toFixed(3);
     rules.push(P + ' { width: ' + px(f.paper[0]) + '; max-width: none; flex: 0 0 auto; min-height: ' + px(f.paper[1]) + '; ' +
         'padding: ' + px(f.top) + ' ' + px(f.right) + ' ' + px(f.bottom) + ' ' + px(f.left) + '; ' +
-        'font-family: ' + family(f, f.fonts.body) + '; font-size: ' + px(f.size) + '; line-height: ' + lead + '; ' +
+        'font-family: ' + family(f, f.fonts.body) + '; font-size: ' + px(f.size) + '; ' + lineHeight(f.size * f.lead * f.stretch) + '; ' +
         'text-align: ' + (f.ragged ? 'left' : 'justify') + '; ' +
         (f.columns === 2 ? 'column-count: 2; column-gap: ' + px(f.columnsep) + '; column-fill: balance; ' : '') + '}');
     if (f.fonts.sansScale) rule('.dn-sf', 'font-size: ' + f.fonts.sansScale + 'em');
+    // TeX shrinks the spaces of a justified line by up to a third to fit a word in; a browser only stretches them.
+    // Spaces a little narrower to start with (about as much as TeX shrinks them on the whole) set about as many
+    // words to a line; and words are broken as TeX's English patterns allow (two letters before, three after)
+    if (!f.ragged) {
+        const body = f.fonts[f.fonts.body] || '';
+        const space = /Times|Palatino|Bookman|Schoolbook|Utopia|Charter/.test(body) ? 0.25 : /Helvetica|Avant/.test(body) || f.fonts.body === 'sans' ? 0.278 : 0.333;
+        rules.push(P + ' { word-spacing: ' + (-0.38 * space).toFixed(3) + 'em; -webkit-hyphenate-limit-before: 2; -webkit-hyphenate-limit-after: 3 }');
+        // lines that aren't justified keep their spaces
+        rule(':is(.dn-maketitle, h1, h2, h3, h4, h5, h6, td, .dn-silent, .dn-comment)', 'word-spacing: normal');
+    }
     // paragraphs: LaTeX's indent, and no space between them unless the document asks for it
     rule('p', 'margin: 0 0 ' + (f.parskip ? (f.parskip * f.size * +lead / f.size).toFixed(3) + 'em' : '0') + '; text-indent: ' + px(f.parindent));
     // headings
@@ -745,7 +979,6 @@ function formatCss(f, shown) {
         if (!tag || name === (chapters ? 'part' : 'chapter')) continue;
         const body = [decls(f, Object.assign({ bold: false, italic: false }, h, { align: h.align || 'left' }), shown)];
         body.push('margin: ' + px((h.before || 2) * 4.3 * f.size / 10) + ' 0 ' + px(h.runin ? 0 : (h.after || 1) * 4.3 * f.size / 10));
-        body.push('line-height: ' + lead);
         if (h.runin) body.push('display: inline');
         rule(tag, body.join('; '));
         if (h.runin) {
@@ -757,14 +990,16 @@ function formatCss(f, shown) {
         }
         if (h.nonum) rule(tag + '[data-num]::before', 'content: none');
         else rule(tag + '[data-num]:not([data-num=""])::before', 'margin-right: 0.6em');
-        if (h.numSuffix) rule(tag + '[data-num]:not([data-num=""])::before', 'content: attr(data-num) "' + h.numSuffix + '"; margin-right: 0');
+        if (h.numSuffix !== undefined || h.numSep !== undefined) rule(tag + '[data-num]:not([data-num=""])::before', 'content: attr(data-num) "' + (h.numSuffix || '').replace(/"/g, '\\"') + '"; margin-right: ' + px(h.numSep !== undefined ? h.numSep : 0));
         rule(tag + ' + p, ' + tag + ' + * > p:first-child', 'text-indent: 0');
     }
     // the title, authors and date; in two columns they span the page
-    rule('.dn-maketitle', 'margin: 0 0 ' + px(1.5 * f.size) + '; line-height: 1.2' + (f.columns === 2 && f.spanTitle ? '; column-span: all' : ''));
+    rule('.dn-maketitle', 'margin: 0 0 ' + px(1.5 * f.size) + (f.columns === 2 && f.spanTitle ? '; column-span: all' : ''));
     rule('.dn-title', decls(f, Object.assign({ bold: false }, f.title), shown) + '; margin-bottom: ' + px(0.8 * f.size));
     rule('.dn-author', decls(f, f.author, shown) + '; margin-bottom: ' + px(0.4 * f.size));
     rule('.dn-date', f.date && f.date.hidden ? 'display: none' : decls(f, f.date, shown));
+    // authblk: the lines after the authors' are the affiliations, in their own font
+    if (f.affil) rule('.dn-author .dn-affil', 'display: block; ' + decls(f, f.affil, shown));
     // titles and headings are not hyphenated
     rule(':is(.dn-maketitle, h1, h2, h3, h4, h5, h6)', 'hyphens: manual; -webkit-hyphens: manual');
     // the abstract
@@ -785,24 +1020,48 @@ function formatCss(f, shown) {
     // floats: in a column, or across the page (figure*, table*)
     rule('.dn-float', 'margin: ' + px(f.size) + ' 0; break-inside: avoid');
     if (f.columns === 2) rule('.dn-float[data-env$="*"]', 'column-span: all');
-    rule('figcaption', 'line-height: 1.25; ' + decls(f, Object.assign({ align: 'left' }, f.caption, { label: undefined }), shown) + '; margin: ' + px(0.5 * f.size) + ' 0 0');
+    rule('figcaption', decls(f, Object.assign({ align: 'left' }, f.caption, { label: undefined }), shown) + '; margin: ' + px(0.5 * f.size) + ' 0 0');
     // a caption of one line is centred, a longer one fills the column (caption's singlelinecheck, LaTeX's own)
     if (!f.caption.align) rule('figcaption', 'display: table; margin-left: auto; margin-right: auto');
     rule('.dn-caption-num', decls(f, f.caption.label, shown));
-    // the references
-    rule('.dn-references', 'line-height: 1.25; ' + decls(f, f.bib, shown));
+    // the references: justified, as LaTeX sets them, natbib's \bibsep apart, without a heading when the class takes
+    // it away (\renewcommand{\bibsection}{})
+    rule('.dn-references ol', 'text-align: justify; font-size: 1em; margin: 0');
+    rule('.dn-references li', 'margin: ' + px(f.bibsep !== undefined ? f.bibsep : 0) + ' 0 0');
+    if (f.bib && f.bib.heading === false) rule('.dn-references-title', 'display: none');
+    // \newpage and the like make a break on the page; their mark takes no room
+    rule('.dn-pagebreak', 'height: 0; margin: 0; padding: 0; border: 0; overflow: hidden; visibility: hidden');
+    rule('.dn-references', decls(f, Object.assign({ size: f.size }, f.bib), shown));
     rule('.dn-references-title', decls(f, f.headings.section, shown));
+    // links: in colour as hyperref draws them (only the number of a citation), or in the text's colour
+    const hy = f.hyper && f.hyper.colorlinks ? f.hyper : null;
+    rule(':is(.dn-cite, .dn-ref, .dn-hyperref)', 'color: ' + (hy ? hy.link : 'inherit'));
+    if (hy) { rule('.dn-cite', 'color: inherit'); rule('.dn-cite .dn-cite-n', 'color: ' + hy.cite); rule('a', 'color: ' + hy.url + '; text-decoration: none'); }
     // maths and tables at the document's size
     rule('.dn-math', 'margin: ' + px(0.6 * f.size) + ' 0');
     // KaTeX draws maths a fifth bigger than the text around it, to match screen fonts; in LaTeX it is the text's size
     rule('.katex', 'font-size: 1.05em');
-    rule('.dn-table', 'font-size: ' + px(sizes.normalsize) + '; line-height: 1.2');
-    rule('.dn-table td', 'padding: ' + px(1) + ' ' + px(6));
+    // tables as tabular sets them: \tabcolsep each side of a cell, rows a strut (\arraystretch) tall, booktabs' rules
+    // and the space around them; --dn-tcs and --dn-as are what the float sets (latex.js)
+    rule('.dn-table', 'font-size: ' + px(sizes.normalsize) + '; --dn-skip: ' + skipOf(f, sizes.normalsize).toFixed(2));
+    const strut = (share, extra) => 'calc(var(--pt) * (var(--dn-as, 1) - 1) * ' + share + ' * var(--dn-skip)' + (extra ? ' + ' + extra : '') + ')';
+    rule('.dn-table td', 'padding: ' + strut(0.7) + ' calc(var(--pt) * var(--dn-tcs, 6)) ' + strut(0.3) +
+        '; line-height: round(nearest, calc(var(--pt) * var(--dn-skip)), 1px); vertical-align: top; hyphens: manual; -webkit-hyphens: manual');
+    rule('.dn-table tr.dn-rule-above td', 'padding-top: ' + strut(0.7, '0.65ex'));
+    rule('.dn-table tr:is(.dn-before-rule, .dn-rule) td', 'padding-bottom: ' + strut(0.3, '0.4ex'));
+    rule('.dn-table tr.dn-rule-above td', 'border-top: calc(var(--pt) * 0.5) solid currentColor');
+    rule('.dn-table tr:first-child.dn-rule-above td', 'border-top-width: calc(var(--pt) * 0.8)');
+    rule('.dn-table tr.dn-rule td', 'border-bottom: calc(var(--pt) * 0.8) solid currentColor');
     for (const name of ['tiny', 'scriptsize', 'footnotesize', 'small', 'normalsize', 'large', 'Large']) {
-        rule('.dn-float[data-size="' + name + '"] :is(.dn-table, .dn-tabular)', 'font-size: ' + px(sizes[name]));
+        rule('.dn-float[data-size="' + name + '"] :is(.dn-table, .dn-tabular)', 'font-size: ' + px(sizes[name]) + '; --dn-skip: ' + skipOf(f, sizes[name]).toFixed(2));
     }
-    // LaTeX comments between paragraphs take no room in the PDF: kept small here
-    rule('.dn-comment:not(.dn-atom)', 'font-size: ' + px(0.6 * f.size) + '; margin: 0; padding: 0 0 0 ' + px(3) + '; opacity: 0.6; line-height: 1.3');
+    // LaTeX comments between paragraphs take no room in the PDF, nor here: a mark in the margin shows where one is
+    rule('.dn-silent', 'height: 0; margin: 0; padding: 0; border: 0; overflow: visible; position: relative; visibility: hidden; line-height: 0');
+    rule('.dn-silent::before', 'content: "\\\\"; visibility: visible; position: absolute; left: ' + px(-14) + '; top: ' + px(-3) +
+        '; font: ' + px(7) + '/1 Menlo, monospace; color: var(--muted); opacity: 0.6; cursor: default');
+    rule('.dn-comment:not(.dn-atom)', 'height: 0; margin: 0; padding: 0; overflow: visible; position: relative; visibility: hidden; line-height: 0');
+    rule('.dn-comment:not(.dn-atom)::before', 'content: "%"; visibility: visible; position: absolute; left: ' + px(-14) + '; top: ' + px(-3) +
+        '; font: ' + px(7) + '/1 Menlo, monospace; color: var(--muted); opacity: 0.6; cursor: default');
     rule(':is(ul, ol)', 'padding-left: ' + px(2.5 * f.size));
     // paragraphs LaTeX doesn't indent
     rule(':is(li p, .dn-env > p:first-of-type, .dn-maketitle + p, .dn-center p, .dn-right p, p[style*="center"], p[style*="right"], .dn-theorem p, .dn-proof p)', 'text-indent: 0');
@@ -814,14 +1073,22 @@ function formatCss(f, shown) {
         'margin: 0 ' + px(-f.right) + ' 0 ' + px(-f.left), 'text-indent: 0', 'line-height: 1',
         'background: linear-gradient(to bottom, var(--paper) 0, var(--paper) ' + B + ', var(--desk) ' + B + ', var(--desk) ' + BG +
         ', var(--paper) ' + BG + ', var(--paper) 100%)'].join('; '));
-    rule('.dn-pagegap::before', 'content: attr(data-page); display: block; text-align: center; color: var(--muted); ' +
-        'font-size: ' + px(0.9 * f.size) + '; padding-top: ' + px(0.4 * f.bottom));
+    // LaTeX's breaks set by the page (editor.js paginate): a column's end, the room at a page's head for its floats,
+    // the hyphen and the full line before a break inside a word or a paragraph
+    rule('.dn-colbreak', 'display: block; height: 0; break-before: column; -webkit-column-break-before: always');
+    rule('.dn-floatroom', 'display: block; column-span: all; user-select: none; -webkit-user-select: none');
+    rule(':is(.dn-colbreak, .dn-pagegap, .dn-floatroom) + *', 'margin-top: 0 !important');
+    rule('.dn-broken', 'text-align-last: justify');
+    rule('.dn-endfill', 'display: inline-block; height: 0; vertical-align: top');
+    rule('.dn-hyph::before', 'content: "-"');
+    // a float LaTeX moved to the head of a page, or to a page of floats
+    rule('.dn-float.dn-placed', 'position: absolute; margin: 0; column-span: none; z-index: 1');
     // measuring (editor.js): the blocks in one column of a column's width, those across the page at the text's width
     rules.push(P + '.dn-measure { column-count: auto; width: ' + px(f.colwidth + f.left + f.right) + ' }');
     rules.push(P + '.dn-measure .dn-spanning { width: ' + px(f.textwidth) + ' }');
     return rules.join('\n');
 }
 
-root.DNFormat = { formatOf, formatCss, dim, fontOf, options, stripComments, macrosOf, PAPERS, SIZES };
+root.DNFormat = { formatOf, formatCss, applyMeasured, fancyCommands, decls, dim, fontOf, options, stripComments, macrosOf, PAPERS, SIZES };
 if (typeof module !== 'undefined') module.exports = root.DNFormat;
 })(typeof window !== 'undefined' ? window : globalThis);

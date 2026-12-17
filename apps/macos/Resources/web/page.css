@@ -58,7 +58,12 @@ body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
 #toolbar .color input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; }
 
 /* --- the page --- */
-#paper { padding: 28px 20px 80px; }
+#paper { padding: 28px 20px 80px; position: relative; }
+/* the running heads and feet of the document's pages (editor.js drawFurniture) */
+#dn-furniture { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; user-select: none; -webkit-user-select: none; }
+#dn-furniture .dn-run { position: absolute; display: grid; grid-template-columns: 1fr auto 1fr; white-space: nowrap; color: var(--ink); }
+#dn-furniture .dn-run-l { text-align: left; } #dn-furniture .dn-run-c { text-align: center; } #dn-furniture .dn-run-r { text-align: right; }
+#dn-furniture .dn-run-rule { position: absolute; height: 0; border-top: 0.4px solid var(--ink); }
 
 #page {
   max-width: calc(760px * var(--zoom, 1)); min-height: calc(900px * var(--zoom, 1)); margin: 0 auto;
@@ -131,7 +136,7 @@ body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
 #page .dn-atom.dn-comment { display: inline-block; width: 0.7em; height: 0.9em; margin: 0 1px; padding: 0; border: 0;
   background: var(--line); border-radius: 2px; vertical-align: -1px; overflow: hidden; color: transparent; }
 #page .dn-label { display: none; }
-#page .dn-ref, #page .dn-cite { color: var(--accent); }
+#page .dn-ref, #page .dn-cite, #page .dn-hyperref { color: var(--accent); }
 #page .dn-logo { font-family: KaTeX_Main, serif; }
 #page .dn-verb { font-family: KaTeX_Typewriter, Menlo, monospace; }
 #page .dn-footnote-mark { color: var(--accent); font-size: 0.7em; }
@@ -151,6 +156,9 @@ body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
 
 /* the block the source is at */
 #page .dn-flash { animation: dn-flash 1.2s ease-out; }
+/* the line on the page a place in the source is on (DN.reveal) */
+.dn-lineflash { position: absolute; z-index: 2; pointer-events: none; border-radius: 3px; mix-blend-mode: multiply; animation: dn-flash 1.2s ease-out forwards; }
+@media (prefers-color-scheme: dark) { .dn-lineflash { mix-blend-mode: screen; } }
 @keyframes dn-flash { from { background: var(--flash); } to { background: transparent; } }
 
 /* popovers */

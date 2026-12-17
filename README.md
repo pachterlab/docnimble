@@ -15,8 +15,14 @@ Code, Codex, Gemini CLI) that edits the same `.tex` file. Docnimble is a sibling
   KaTeX, and section, equation, figure and theorem numbers, `\ref`s and citations are filled in. The page is set the
   way the PDF will be: the class's paper, margins, columns and fonts, and how it sets headings, the title, the
   abstract, captions and the references (read from the class file when it is in the project, as a journal's often
-  is, and known for IEEEtran, revtex, acmart, elsarticle, amsart and llncs), with the pages marked. Page breaks are
-  close to LaTeX's, not the same. Zoom the page and the source separately (the buttons in each pane's header, or
+  is, and known for IEEEtran, revtex, acmart, elsarticle, amsart and llncs). TeX itself is asked for the layout
+  (a page of nothing typeset with your preamble, once for each preamble): the paper, the text's place and height, the
+  head and foot, the leading and the float parameters are what the PDF will have. The pages are set as LaTeX sets
+  them: columns filled to the foot, paragraphs broken across columns and pages, `figure*` and `table*` moved to the
+  head of a later page or onto a page of floats by `\dbltopfraction` and the rest, the running heads and feet of the
+  class (fancyhdr), and the numbers as the class shows them (`\thesubsection`, natbib's citations, xr's references to
+  another document's `.aux`). Lines are broken by WebKit, not TeX, so a page can end a line or two from the PDF's.
+  Zoom the page and the source separately (the buttons in each pane's header, or
   ⌘= ⌘− ⌘0 for the pane you are in). Its toolbar has:
   - paragraph style, text size, bold, italic, underline, strikethrough, superscript, subscript, monospace and
     colour;
@@ -115,6 +121,7 @@ tests/run_webkit.sh tools             # fonts, Insert, special characters, count
 |---|---|
 | `apps/macos/Sources/Docnimble/` | the app (Swift/AppKit): window, project, sidebar, source editor, page view, PDF and SyncTeX, terminal and messages, settings, fonts, templates |
 | `apps/macos/Resources/web/latex.js` | LaTeX → blocks → editable page, and the page → LaTeX |
+| `apps/macos/Resources/web/format.js` | the document's look as the PDF has it (class, preamble, and the layout TeX reports: `TeXLayout.swift`), as the page's stylesheet; `editor.js` sets the pages |
 | `apps/macos/Resources/web/redline.js`, `redline.html` | the redline of two versions, and the version history's page |
 | `apps/macos/Resources/web/merge.js` | someone else's edits (an agent's, a co-author's) as suggestions on the page |
 | `apps/macos/Resources/web/docx.js` | Word documents: the page to .docx, and .docx back to LaTeX (equations both ways) |

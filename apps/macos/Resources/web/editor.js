@@ -77,6 +77,15 @@ window.DN = {
         if (!find.hidden) runFind();
         return true;
     },
+    /** The layout TeX reports for the preamble (TeXLayout.swift): the page drawn to it. */
+    setLayout(m) {
+        lastOpts = Object.assign({}, lastOpts, { measured: m });
+        if (!state) return false;
+        applyFormat(state.doc);
+        layoutMargin();
+        paginate();
+        return true;
+    },
     /** Zoom the page (1: the paper as wide as the pane), keeping the same place in view. */
     setZoom(z) {
         const at = document.documentElement.scrollHeight ? (window.scrollY + window.innerHeight / 2) / document.documentElement.scrollHeight : 0;
@@ -98,9 +107,22 @@ window.DN = {
     reveal(offset, file) {
         const el = L.blockAt(page, offset, file);
         if (!el) return false;
-        const r = el.getBoundingClientRect();
-        if (r.top < 60 || r.bottom > window.innerHeight) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        el.classList.remove('dn-flash'); void el.offsetWidth; el.classList.add('dn-flash');
+        // the line the place is on, lit across its column; the whole block when the place can't be found in it
+        let line = null;
+        try { line = lineRectAt(el, pagePointOf(el, offset, false)); } catch (e) { line = null; }
+        const r = line || el.getBoundingClientRect();
+        if (r.top < 60 || r.bottom > window.innerHeight) {
+            if (line) window.scrollBy({ top: (r.top + r.bottom) / 2 - window.innerHeight / 2, behavior: 'smooth' });
+            else el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        }
+        if (!line) { el.classList.remove('dn-flash'); void el.offsetWidth; el.classList.add('dn-flash'); return true; }
+        const paper = document.getElementById('paper'), pr = paper.getBoundingClientRect();
+        paper.querySelectorAll('.dn-lineflash').forEach(f => f.remove());
+        const f = document.createElement('div');
+        f.className = 'dn-lineflash';
+        f.style.cssText = 'left:' + (line.left - pr.left) + 'px;top:' + (line.top - pr.top) + 'px;width:' + (line.right - line.left) + 'px;height:' + (line.bottom - line.top) + 'px';
+        paper.appendChild(f);
+        setTimeout(() => f.remove(), 1300);
         return true;
     },
     focus() { page.focus(); },
@@ -182,7 +204,7 @@ function caretPosition() {
 }
 
 /** The page's top-level nodes, without the gaps between pages (they come and go as the page is laid out). */
-function topBlocks() { return Array.from(page.childNodes).filter(n => !(n.classList && n.classList.contains('dn-pagegap'))); }
+function topBlocks() { return Array.from(page.childNodes).filter(n => !(n.classList && n.classList.contains('dn-chrome'))); }
 
 function restoreCaret(c) {
     const block = topBlocks()[c.index];
@@ -661,10 +683,26 @@ chars.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefa
 function applyFormat(doc) {
     const F = window.DNFormat;
     format = null;
-    try { format = F ? F.formatOf(doc.pre || '', lastOpts.classes || {}) : null; } catch (e) { console.error(e); }
+    try { format = F ? F.formatOf(doc.pre || '', lastOpts.classes || {}, lastOpts.measured || null) : null; } catch (e) { console.error(e); }
     const shown = Object.fromEntries((fonts.gyre || []).map(g => [g[0], g[1]]));
     formatStyle.textContent = format ? F.formatCss(format, shown) : '';
     page.classList.toggle('dn-format', !!format);
+    // citations as natbib sets them, when the class loads it (the preamble's own \usepackage is read by latex.js)
+    if (format && format.natbib !== undefined) {
+        const o = format.natbib;
+        doc.cites = Object.assign({}, doc.cites, { natbib: true, style: /numbers|super/.test(o) ? 'numeric' : 'authoryear',
+            open: /square/.test(o) ? '[' : '(', close: /square/.test(o) ? ']' : ')', sort: /sort/.test(o), compress: /compress/.test(o) });
+    }
+    // the labels of the documents xr's \externaldocument names, from their .aux files (the app sends them)
+    page._dnExternal = {};
+    const xr = /\\externaldocument\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/g;
+    for (let m; (m = xr.exec(doc.pre || ''));) {
+        const aux = (lastOpts.aux || {})[m[2].trim().replace(/\.tex$/, '')] || '';
+        const re = /\\newlabel\{([^}]*)\}\{\{((?:[^{}]|\{[^{}]*\})*)\}/g;
+        for (let n; (n = re.exec(aux));) page._dnExternal[(m[1] || '') + n[1]] = n[2].replace(/\\relax\s*|[{}]/g, '');
+    }
+    // how the class numbers headings (L.number reads it)
+    page._dnCounters = format && format.counters || {};
     // the names captions are numbered with (L.number reads them)
     if (format) {
         page.dataset.figureName = format.caption.figure;
@@ -689,8 +727,11 @@ function fitPaper() {
     if (!format) { page.style.removeProperty('--pt'); return before !== ''; }
     const side = document.body.classList.contains('has-margin') ? 258 : 0;
     const room = Math.max(240, document.documentElement.clientWidth - 40 - side);
-    const pt = Math.min(1.75, room / format.paper[0]) * zoom;
-    const now = pt.toFixed(4) + 'px';
+    let pt = Math.min(1.75, room / format.paper[0]) * zoom;
+    // the text's lines a whole number of pixels apart (WebKit sets them so in columns): the scale a hair smaller
+    const skip = format.size * format.lead * format.stretch;
+    if (Math.floor(skip * pt) >= 4) pt = Math.floor(skip * pt) / skip;
+    const now = pt.toFixed(5) + 'px';
     page.style.setProperty('--pt', now);
     return now !== before;
 }
@@ -717,20 +758,117 @@ function pageBlocks(root) {
     return out;
 }
 
-/** Put the gaps between pages: measure each block in a column (one across the page, such as the title or a
- *  figure*, at the text's width), fill each sheet's columns to the text's height, and start a new sheet before the
- *  block that would overflow it. The blocks are measured in a copy of the page out of sight, in one column: the page
- *  itself stays in its columns (WebKit misplaces blocks across the columns when they are taken away and back). */
+// --- the pages, set as LaTeX sets them ---------------------------------------------------------------------------
+
+// the running heads and feet, drawn over the paper
+const furniture = document.createElement('div');
+furniture.id = 'dn-furniture';
+furniture.setAttribute('aria-hidden', 'true');
+document.getElementById('paper').appendChild(furniture);
+
+const CHROME_SET = '.dn-pagegap, .dn-colbreak, .dn-floatroom, .dn-endfill, .dn-hyph';
+
+/** Take out what paginate put in: its breaks (text split for them is joined again), where it drew the floats, the
+ *  running heads and feet. */
+function unpaginate() {
+    const touched = new Set();
+    page.querySelectorAll(CHROME_SET).forEach(n => { if (n.parentNode && n.parentNode !== page) touched.add(n.parentNode); n.remove(); });
+    touched.forEach(p => p.normalize());
+    page.querySelectorAll('.dn-broken').forEach(el => { el.classList.remove('dn-broken'); if (!el.className) el.removeAttribute('class'); });
+    page.querySelectorAll('.dn-float.dn-placed').forEach(el => {
+        el.classList.remove('dn-placed');
+        for (const k of ['top', 'left', 'width']) el.style.removeProperty(k);
+        if (!el.getAttribute('style')) el.removeAttribute('style');
+    });
+    page.style.removeProperty('padding-bottom');
+    furniture.replaceChildren();
+}
+
+/** The text nodes and the atoms (maths, citations: drawn as a whole) of `el`, in order. */
+function leaves(el, out) {
+    for (const n of el.childNodes) {
+        if (n.nodeType === 3) { if (n.data.trim()) out.push(n); continue; }
+        if (n.nodeType !== 1 || n.classList.contains('dn-chrome') || n.tagName === 'BR') continue;
+        if (n.getAttribute('contenteditable') === 'false' || n.tagName === 'IMG') out.push(n);
+        else leaves(n, out);
+    }
+    return out;
+}
+
+/** The lines `el` is set in: [{top, bottom}] in the window's pixels, top to bottom. */
+function lineBoxes(el) {
+    const rects = [];
+    const r = document.createRange();
+    for (const n of leaves(el, [])) {
+        let list;
+        if (n.nodeType === 3) { r.selectNodeContents(n); list = r.getClientRects(); } else list = n.getClientRects();
+        for (const x of list) if (x.height > 0) rects.push(x);
+    }
+    rects.sort((a, b) => a.top - b.top);
+    const lines = [];
+    for (const x of rects) {
+        const last = lines[lines.length - 1];
+        if (last && (x.top + x.bottom) / 2 < last.bottom) { last.top = Math.min(last.top, x.top); last.bottom = Math.max(last.bottom, x.bottom); }
+        else lines.push({ top: x.top, bottom: x.bottom });
+    }
+    return lines;
+}
+
+/** Where in `el` the line at `top` begins: [text node, character] or [element, child's index]. */
+function lineStart(el, top, tol) {
+    const r = document.createRange();
+    // the top of a character's box; a space folded into another has none, and goes with the character after it
+    const charTop = (n, i) => {
+        for (let k = i; k < Math.min(n.length, i + 6); k++) {
+            r.setStart(n, k); r.setEnd(n, k + 1);
+            const rs = r.getClientRects();
+            if (rs.length) return rs[rs.length - 1].top;
+        }
+        return Infinity;
+    };
+    for (const n of leaves(el, [])) {
+        if (n.nodeType !== 3) {
+            const rs = n.getClientRects();
+            if (rs.length && rs[0].top >= top - tol) return [n.parentNode, Array.prototype.indexOf.call(n.parentNode.childNodes, n)];
+            continue;
+        }
+        r.selectNodeContents(n);
+        const rs = r.getClientRects();
+        if (!rs.length || rs[rs.length - 1].top < top - tol) continue;
+        let lo = 0, hi = n.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (charTop(n, mid) >= top - tol) hi = mid; else lo = mid + 1; }
+        return [n, lo];
+    }
+    return null;
+}
+
+const pathOf = (root, n) => { const p = []; while (n && n !== root) { p.unshift(Array.prototype.indexOf.call(n.parentNode.childNodes, n)); n = n.parentNode; } return p; };
+const nodeAt = (root, p) => p.reduce((n, i) => n && n.childNodes[i], root);
+const BLOCKISH = /^(P|LI|DIV|UL|OL|BLOCKQUOTE|H[1-6]|FIGURE|TABLE|PRE|DL|DT|DD)$/;
+
+/** Set the document's pages as LaTeX does, by the format and the float parameters TeX reported:
+ *  - each column is filled to the text's height; a paragraph (a list, the references) that doesn't fit is broken
+ *    between two of its lines and goes on in the next column; a heading goes with what follows it;
+ *  - a float across the page (figure*, table*; in one column, every float LaTeX can't keep here) goes to the head of
+ *    a later page, or onto a page of floats, as \dbltopfraction, \dbltopnumber, \dblfloatpagefraction and the rest
+ *    allow, in order;
+ *  - the breaks and the room for floats are page chrome (.dn-chrome, which saving and the other views skip); a float
+ *    stays in the text where it is written and is drawn where it goes;
+ *  - the running heads and feet are drawn over the paper.
+ *  The blocks are measured in a copy of the page out of sight, in one column of a column's width (WebKit misplaces
+ *  blocks across the columns when the page's own columns are taken away and back). */
 function paginate() {
     clearTimeout(paginateTimer);
-    page.querySelectorAll('.dn-pagegap').forEach(g => g.remove());
+    unpaginate();
     if (!format) return;
     const pt = parseFloat(page.style.getPropertyValue('--pt')) || 1;
     const cols = format.columns;
-    const height = format.textheight * pt;
+    const H = format.textheight * pt;
+    const FP = format.floats;
     const blocks = pageBlocks(page);
     if (!blocks.length) return;
     const spans = blocks.map(b => cols > 1 && getComputedStyle(b).columnSpan === 'all');
+    const floating = blocks.map(b => b.classList.contains('dn-float') && (cols === 1 || /\*$/.test(b.dataset.env || '')));
 
     const probe = page.cloneNode(true);
     probe.removeAttribute('contenteditable');
@@ -744,46 +882,213 @@ function paginate() {
         const r = liveImgs[i] && liveImgs[i].getBoundingClientRect();
         if (r && r.height) { img.style.width = r.width + 'px'; img.style.height = r.height + 'px'; img.style.maxWidth = 'none'; }
     });
-    copies.forEach((c, i) => { if (spans[i]) c.classList.add('dn-spanning'); });
+    copies.forEach((c, i) => { if (spans[i] || floating[i]) c.classList.add('dn-spanning'); });
     document.body.appendChild(probe);
-    const tops = copies.map(c => c.getBoundingClientRect().top);
-    const last = copies[copies.length - 1];
-    const end = last.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(last).marginBottom) || 0);
-    const inline = copies.map(c => getComputedStyle(c).display === 'inline');
-    probe.remove();
+    const items = [];
+    try {
+        const rects = copies.map(c => c.getBoundingClientRect());
+        const tops = rects.map(r => r.top);
+        const last = copies[copies.length - 1];
+        const end = rects[rects.length - 1].bottom + (parseFloat(getComputedStyle(last).marginBottom) || 0);
+        const next = i => (i + 1 < blocks.length ? tops[i + 1] : end);
+        const inline = copies.map(c => getComputedStyle(c).display === 'inline');
+        const tol = 0.35 * format.size * format.lead * pt;
+        const lineCache = new Map();
+        const linesOf = i => { if (!lineCache.has(i)) lineCache.set(i, lineBoxes(copies[i])); return lineCache.get(i); };
+        const splittable = b => /^(P|UL|OL|BLOCKQUOTE|DL)$/.test(b.tagName) ||
+            ['dn-references', 'dn-thebibliography', 'dn-abstract', 'dn-keyword', 'dn-env'].some(c => b.classList.contains(c));
+        const sep = { float: (cols > 1 ? FP.dblfloatsep : FP.floatsep) * pt, text: (cols > 1 ? FP.dbltextfloatsep : FP.textfloatsep) * pt,
+            page: (cols > 1 ? FP.dblfpsep : FP.fpsep) * pt };
+        const topFrac = cols > 1 ? FP.dbltop : FP.top, pageFrac = cols > 1 ? FP.dblpage : FP.page;
+        const topNum = cols > 1 ? FP.dbltopnumber : FP.topnumber;
+        // where a float may go ([tp]); a float across two columns can't be here (h), and LaTeX puts one that asks only
+        // for that at the head of a page; a float in one column that can't be here goes there too ("h" becomes "ht")
+        const specOf = el => {
+            const m = /^\\begin\s*\{[^}]*\}\s*\[([^\]]*)\]/.exec(el.dataset.tex || '');
+            let spec = m ? m[1] : (cols > 1 ? 'tp' : 'tbp');
+            if (cols > 1) spec = spec.replace(/[hHb]/g, '');
+            if (!/[tpb]/.test(spec)) spec += 't';
+            return spec;
+        };
 
-    const breaks = [];
-    let used = 0;
-    for (let i = 0; i < blocks.length; i++) {
-        const h = (i + 1 < blocks.length ? tops[i + 1] : end) - tops[i];
-        if (h <= 0) continue;
-        const cost = spans[i] ? h * cols : h;
-        // a run-in heading stays with the paragraph after it
-        if (used > 0 && used + cost > cols * height && !(i > 0 && inline[i - 1])) { breaks.push(i); used = 0; }
-        used += cost;
-        if (blocks[i].classList.contains('dn-pagebreak') || /^\\(newpage|clearpage|cleardoublepage)\b/.test(blocks[i].dataset.tex || '')) {
-            if (i + 1 < blocks.length) breaks.push(i + 1);
-            used = 0;
+        let sheet = 0, col = 0, base = 0, y = 0, colEnd = 0, head = null;
+        const queue = [];
+        // a full sheet's columns are balanced by WebKit, which ends its first column where LaTeX does, give or take a
+        // line; only a sheet that ends early (\clearpage, the last) needs its column break put in, which is dear (each
+        // forced break in the columns costs WebKit a long layout)
+        const lineH = format.size * format.lead * pt;
+        let sheetBreaks = [];
+        const endSheet = () => { if (y >= H - 1.5 * lineH) for (const it of sheetBreaks) it.drop = true; sheetBreaks = []; };
+        // a new sheet: its pages of floats first (\@tryfcolumn), then the floats at its head
+        const newSheet = (point, flush) => {
+            endSheet();
+            items.push({ point, kind: 'gap' });
+            sheet++;
+            for (;;) {
+                const take = [];
+                let used = 0;
+                for (const q of queue) {
+                    if (!flush && !/p/.test(q.spec)) break;
+                    const add = q.h + (take.length ? sep.page : 0);
+                    if (take.length && used + add > H + 0.5) break;
+                    take.push(q); used += add;
+                }
+                if (!take.length || !(flush || used >= pageFrac * H || take.some(q => /!/.test(q.spec)))) break;
+                // \@fptop, \@fpsep and \@fpbot stretch: the floats spread over the page
+                const unit = Math.max(0, H - used) / (2 * take.length);
+                let at = unit;
+                const floats = take.map(q => { const f = { el: q.el, y: at }; at += q.h + sep.page + 2 * unit; return f; });
+                queue.splice(0, take.length);
+                items.push({ point, kind: 'room', h: H, floats });
+                if (flush && !queue.length && point.end) return;
+                items.push({ point, kind: 'gap' });
+                sheet++;
+            }
+            const top = [];
+            let used = 0;
+            for (const q of queue) {
+                if (!/t/.test(q.spec) || top.length >= topNum) break;
+                const y0 = used + (top.length ? sep.float : 0);
+                if (y0 + q.h > (/!/.test(q.spec) ? H : topFrac * H)) break;
+                top.push({ el: q.el, y: y0 }); used = y0 + q.h;
+            }
+            queue.splice(0, top.length);
+            base = top.length ? used + sep.text : 0;
+            if (top.length) items.push({ point, kind: 'room', h: base, floats: top });
+            col = 0; y = base; colEnd = 0; head = null;
+        };
+        const nextColumn = point => {
+            if (col + 1 < cols) {
+                colEnd = Math.max(colEnd, y); col++; y = base; head = null;
+                const it = { point, kind: 'colbreak' };
+                items.push(it); sheetBreaks.push(it);
+            }
+            else newSheet(point, false);
+        };
+
+        for (let i = 0; i < blocks.length; i++) {
+            const b = blocks[i];
+            if (floating[i]) {
+                const h = rects[i].height, spec = specOf(b);
+                // in one column a float may stay where it is, when there's room
+                const here = cols === 1 && /[hH]/.test(spec) && !queue.length && y + h <= H + 0.5;
+                if (!here) { queue.push({ el: b, h, spec }); continue; }
+            }
+            if (b.classList.contains('dn-pagebreak') || /^\\(newpage|clearpage|cleardoublepage|pagebreak)\b/.test(b.dataset.tex || '')) {
+                const clear = /^\\clear/.test(b.dataset.tex || '');
+                if (cols > 1 && !clear) nextColumn({ i: i + 1 }); else newSheet({ i: i + 1 }, clear);
+                continue;
+            }
+            let h = next(i) - tops[i], own = rects[i].height;
+            if (h <= 0 && own <= 0) continue;
+            if (spans[i]) {
+                // across the page in the text (the title): under both columns so far
+                const at = Math.max(colEnd, y);
+                if (at > base + 0.5 && at + own > H + 0.5) newSheet({ i }, false);
+                y = Math.max(colEnd, y) + h; base = y; col = 0; colEnd = 0; head = null;
+                continue;
+            }
+            let from = 0;
+            for (;;) {
+                const room = H - y;
+                if (own <= room + 0.5) { y += h; break; }
+                // broken between two of its lines
+                let k = 0, lines = null;
+                const lead = () => lines[0].top - tops[i];
+                if (splittable(b)) {
+                    lines = linesOf(i);
+                    for (let j = from + 1; j < lines.length; j++) {
+                        if (lines[j].top - lines[from].top + lead() <= room + 0.5) k = j; else break;
+                    }
+                }
+                const at = k > from ? lineStart(copies[i], lines[k].top, tol) : null;
+                if (at) {
+                    y += lines[k].top - lines[from].top + lead();
+                    nextColumn({ i, at: [pathOf(copies[i], at[0]), at[1]] });
+                    h = next(i) - lines[k].top + lead();
+                    own = rects[i].bottom - lines[k].top + lead();
+                    from = k;
+                    continue;
+                }
+                // none of it fits: it starts the next column, with a heading just before it
+                if (y > base + 0.5) {
+                    if (head && from === 0) { const hh = head.h; nextColumn({ i: head.i }); y += hh; head = null; }
+                    else nextColumn({ i });
+                    continue;
+                }
+                // taller than a column: it runs over, as it would in LaTeX
+                y += h;
+                break;
+            }
+            head = /^H[1-6]$/.test(b.tagName) ? { i, h } : null;
         }
+        // the floats still waiting: on pages of their own at the end (\clearpage)
+        if (queue.length) newSheet({ i: blocks.length, end: true }, true);
+        else endSheet();
+    } finally {
+        probe.remove();
     }
-    const gaps = [];
-    for (const i of Array.from(new Set(breaks)).sort((a, b) => a - b)) {
-        const gap = document.createElement('div');
-        gap.className = 'dn-chrome dn-pagegap';
-        gap.contentEditable = 'false';
-        gap.dataset.page = String(gaps.length + 1);
-        blocks[i].parentNode.insertBefore(gap, blocks[i]);
-        gaps.push(gap);
+    for (let k = items.length - 1; k >= 0; k--) if (items[k].drop) items.splice(k, 1);
+
+    // put the breaks in, from the last: a place inside a block is a path to a text node and a character there
+    const key = p => [p.i].concat(p.at ? p.at[0].concat([p.at[1]]) : [-1]);
+    const cmp = (a, b) => { const x = key(a), y = key(b); for (let k = 0; k < Math.max(x.length, y.length); k++) { const d = (x[k] ?? -2) - (y[k] ?? -2); if (d) return d; } return 0; };
+    const groups = [];
+    for (const it of items) { const g = groups.find(g => cmp(g.point, it.point) === 0); if (g) g.items.push(it); else groups.push({ point: it.point, items: [it] }); }
+    groups.sort((a, b) => cmp(b.point, a.point));
+    const make = it => {
+        const el = document.createElement(it.kind === 'colbreak' ? 'div' : 'div');
+        el.className = 'dn-chrome dn-' + (it.kind === 'gap' ? 'pagegap' : it.kind === 'room' ? 'floatroom' : 'colbreak');
+        el.contentEditable = 'false';
+        if (it.kind === 'room') { el.style.height = it.h.toFixed(1) + 'px'; el._floats = it.floats; }
+        return el;
+    };
+    const span = cls => { const s = document.createElement('span'); s.className = 'dn-chrome ' + cls; s.contentEditable = 'false'; return s; };
+    const broken = new Set();
+    for (const g of groups) {
+        const p = g.point;
+        let parent, ref, before = [];
+        if (p.i >= blocks.length) { const lastB = blocks[blocks.length - 1]; parent = lastB.parentNode; ref = lastB.nextSibling; }
+        else if (!p.at) { parent = blocks[p.i].parentNode; ref = blocks[p.i]; }
+        else {
+            const block = blocks[p.i];
+            let n = nodeAt(block, p.at[0]);
+            if (!n) continue;
+            if (n.nodeType === 3) {
+                const text = n.data, off = p.at[1];
+                const prev = text[off - 1], cur = text[off];
+                ref = off > 0 ? (off < text.length ? n.splitText(off) : n.nextSibling) : n;
+                parent = n.parentNode;
+                if (prev && cur && /[^\s\-‐-—/]/.test(prev) && /\S/.test(cur)) before.push(span('dn-hyph'));
+            } else { parent = n; ref = n.childNodes[p.at[1]] || null; }
+            // at the start of an element (an item of a list, an emphasis), the break goes before it
+            while (ref && parent !== block && Array.from(parent.childNodes).find(c => !(c.nodeType === 3 && !c.data.trim()) && !(c.classList && c.classList.contains('dn-chrome'))) === ref &&
+                   !before.length) { ref = parent; parent = parent.parentNode; }
+            // a break inside a paragraph: its line before the break is a full line, set justified
+            if (!(ref && ref.nodeType === 1 && BLOCKISH.test(ref.tagName))) {
+                let holder = parent;
+                while (holder !== block && !(holder.nodeType === 1 && BLOCKISH.test(holder.tagName) && getComputedStyle(holder).display !== 'inline')) holder = holder.parentNode;
+                if (getComputedStyle(holder).textAlign === 'justify') broken.add(holder);
+            }
+        }
+        for (const el of before.concat(g.items.map(make))) parent.insertBefore(el, ref);
     }
-    if (!gaps.length) return;
+
+    // Measured all at once, then all set: each change read back has WebKit lay the whole document out again.
+    // The floats are drawn over the room left for them, out of the text's flow
+    const placed = [];
+    page.querySelectorAll('.dn-floatroom').forEach(room => {
+        for (const f of room._floats || []) { f.el.classList.add('dn-placed'); placed.push({ room, f }); }
+    });
+    const gaps = Array.from(page.querySelectorAll('.dn-pagegap'));
     // WebKit can leave a block across the columns where it was before the page changed (drawn at the end): taking
     // its span away and back has it placed again
-    const across = blocks.filter((b, i) => spans[i]).concat(gaps);
+    const across = blocks.filter((b, i) => spans[i] && !floating[i]).concat(gaps, Array.from(page.querySelectorAll('.dn-floatroom')));
     const misplaced = () => {
         let prev = -Infinity;
         for (const el of across.slice().sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)) {
             const t = el.getBoundingClientRect().top;
-            if (t < prev) return true;
+            if (t < prev - 1) return true;
             prev = t;
         }
         return false;
@@ -791,17 +1096,187 @@ function paginate() {
     for (let tries = 0; cols > 1 && tries < 3 && misplaced(); tries++) {
         across.forEach(el => { el.style.columnSpan = 'none'; });
         void page.offsetHeight;
-        across.forEach(el => { el.style.columnSpan = ''; if (!el.getAttribute('style')) el.removeAttribute('style'); });
+        across.forEach(el => { el.style.removeProperty('column-span'); if (!el.getAttribute('style')) el.removeAttribute('style'); });
         void page.offsetHeight;
     }
-    // each sheet as tall as the paper: the gap after a short one is pushed down to the foot of its page
-    const rects = gaps.map(g => g.getBoundingClientRect());
-    const top = page.getBoundingClientRect().top + format.top * pt;
-    for (let k = 0; k < gaps.length; k++) {
-        const start = k === 0 ? top : rects[k - 1].bottom;
-        const fill = height - (rects[k].top - start);
-        if (fill > 1) gaps[k].style.marginTop = fill.toFixed(1) + 'px';
+    // a broken paragraph's lines before each break are justified (text-align-last), and its own last line is kept as
+    // it was, short, by a filler as wide as the rest of that line: where that line starts and ends (the paragraph is
+    // in pieces across the columns: its own box isn't)
+    const fills = [];
+    for (const el of broken) {
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        const rs = Array.from(r.getClientRects()).filter(x => x.height > 0);
+        if (!rs.length) continue;
+        const lastTop = rs.reduce((a, x) => Math.max(a, x.top), -Infinity);
+        const onLast = rs.filter(x => Math.abs(x.top - lastTop) < 4);
+        const cs = getComputedStyle(el);
+        const width = el.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+        fills.push([el, Math.min(...onLast.map(x => x.left)) + width - Math.max(...onLast.map(x => x.right))]);
     }
+    const pageRect = page.getBoundingClientRect();
+    const gr = gaps.map(g => g.getBoundingClientRect());
+    // a break inside a list or a quotation is as wide as the paper all the same: what its containers indent, taken
+    // back (from their styles, which needs no layout)
+    const nested = gaps.filter(g => g.parentNode !== page).map(g => {
+        let l = 0, rt = 0;
+        for (let a = g.parentNode; a && a !== page; a = a.parentNode) {
+            const cs = getComputedStyle(a);
+            if (cs.display === 'inline') continue;
+            l += (parseFloat(cs.marginLeft) || 0) + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            rt += (parseFloat(cs.marginRight) || 0) + (parseFloat(cs.borderRightWidth) || 0) + (parseFloat(cs.paddingRight) || 0);
+        }
+        return [g, -format.left * pt - l, -format.right * pt - rt];
+    });
+    // each sheet as tall as the paper: the gap after it at the foot of its page
+    const line = format.size * format.lead * pt;
+    const top0 = pageRect.top + format.top * pt;
+    const gapFills = gaps.map((g, k) => {
+        const start = k === 0 ? top0 : gr[k - 1].bottom;
+        const fill = H - (gr[k].top - start);
+        return fill < -1.6 * line ? 0 : fill;
+    });
+    for (const [el, w] of fills) {
+        el.classList.add('dn-broken');
+        const fill = span('dn-endfill');
+        fill.style.width = Math.max(0, w - 1).toFixed(1) + 'px';
+        el.appendChild(fill);
+    }
+    for (const [g, ml, mr] of nested) { g.style.marginLeft = ml.toFixed(1) + 'px'; g.style.marginRight = mr.toFixed(1) + 'px'; }
+    gaps.forEach((g, k) => { if (Math.abs(gapFills[k]) > 0.5) g.style.marginTop = gapFills[k].toFixed(1) + 'px'; });
+    // the sheets' tops now, the floats drawn, the last sheet as tall as the paper, the heads and feet
+    const paper = document.getElementById('paper').getBoundingClientRect();
+    const pr = page.getBoundingClientRect();
+    const textTops = [pr.top + format.top * pt].concat(gaps.map(g => g.getBoundingClientRect().bottom));
+    const left = pr.left + format.left * pt - paper.left;
+    const roomTops = new Map(placed.map(({ room }) => [room, room.getBoundingClientRect().top]));
+    for (const { room, f } of placed) {
+        f.el.style.top = (roomTops.get(room) - paper.top + f.y).toFixed(1) + 'px';
+        f.el.style.left = left.toFixed(1) + 'px';
+        f.el.style.width = (format.textwidth * pt).toFixed(1) + 'px';
+    }
+    const want = textTops[textTops.length - 1] + H + format.bottom * pt;
+    if (want > pr.bottom + 0.5) page.style.paddingBottom = (format.bottom * pt + want - pr.bottom).toFixed(1) + 'px';
+    drawFurniture(textTops.map(t => t - paper.top), left, pt);
+}
+
+// --- running heads and feet ---------------------------------------------------------------------------------------
+
+const FONT_DECL = /\\(normalfont|sffamily|rmfamily|ttfamily|bfseries|mdseries|itshape|upshape|slshape|scshape|selectfont|tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge|em)\b\s*/g;
+
+/** A slot of a page style as the page shows it, for page `n` of `total`: macros expanded, the page's numbers in. */
+function runOf(tex, n, total, marks) {
+    const F = window.DNFormat, f = format;
+    const keep = /^(thepage|today|leftmark|rightmark|pageref|hspace|textit|textbf|textsf|textrm|texttt|emph|textcolor|textendash|textemdash)$/;
+    let s = tex;
+    for (let pass = 0; pass < 8; pass++) {
+        const was = s;
+        s = s.replace(/\\([A-Za-z@]+)/g, (all, name) => {
+            const body = f.macros && f.macros['\\' + name];
+            return body !== undefined && !keep.test(name) && !/#\d/.test(body) ? '{' + body + '}' : all;
+        });
+        if (s === was) break;
+    }
+    s = s.replace(/\\if[A-Za-z@]*[\s\S]*?(?:\\else([\s\S]*?))?\\fi\b/g, (a, other) => other || '');
+    const value = name => {
+        if (name === 'title') return state && state.doc.title && state.doc.title.title ? state.doc.title.title.text : '';
+        const m = new RegExp('\\\\' + name + '\\s*\\{([^{}]*)\\}').exec(f.pre || '');
+        return m ? m[1] : '';
+    };
+    s = s.replace(/\\thepage\b/g, String(n)).replace(/\\pageref\*?\s*\{LastPage\}/g, String(total))
+        .replace(/\\today\b/g, new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }))
+        .replace(/\\(leftmark|rightmark)\b/g, (a, which) => ((marks || {})[which] || '').replace(/([\\{}$&%#_^~])/g, '\\$1'))
+        .replace(/\\@([A-Za-z]+)/g, (a, name) => value(name));
+    const st = F.fontOf(s, F.SIZES[f.size] || F.SIZES[10], f.macros || {});
+    s = s.replace(/\\fontsize\s*\{[^}]*\}\s*\{[^}]*\}/g, '').replace(/\\(color|fontfamily)\s*\{[^}]*\}/g, '').replace(FONT_DECL, '');
+    return { tex: s.trim(), style: st };
+}
+
+function drawRun(tex, n, total, marks) {
+    const run = runOf(tex, n, total, marks);
+    const out = document.createElement('span');
+    // \hspace{7pt} as that much room
+    const parts = run.tex.split(/\\hspace\*?\s*\{([^}]*)\}/);
+    parts.forEach((p, k) => {
+        if (k % 2) {
+            const sp = document.createElement('span');
+            sp.style.display = 'inline-block';
+            const w = window.DNFormat.dim(p) || 0;
+            sp.style.width = 'calc(var(--pt) * ' + w.toFixed(2) + ')';
+            out.appendChild(sp);
+        } else if (p.trim() || p) {
+            try { for (const node of L.inlineFragment(p, page)) out.appendChild(node); } catch (e) { out.appendChild(document.createTextNode(p)); }
+        }
+    });
+    return { el: out, style: run.style };
+}
+
+/** The heads and feet of the pages whose text starts at `tops` (pixels in the paper), the text at `left`. */
+function drawFurniture(tops, left, pt) {
+    furniture.replaceChildren();
+    const f = format;
+    if (!f || !state) return;
+    furniture.style.setProperty('--pt', pt + 'px');
+    const total = tops.length;
+    const shown = Object.fromEntries((fonts.gyre || []).map(g => [g[0], g[1]]));
+    const titled = !!page.querySelector('.dn-maketitle');
+    // the marks of each page, as fancyhdr has them: \leftmark the last section's (on the page or before it),
+    // \rightmark the first subsection's on the page (else the last before); "M11  Statistical inference"
+    const paperTop = document.getElementById('paper').getBoundingClientRect().top;
+    const pageOf = y => { let k = 0; while (k + 1 < tops.length && tops[k + 1] <= y + 1) k++; return k; };
+    const heads = Array.from(page.querySelectorAll('h2, h3')).filter(h => h.dataset.num && !h.closest('.dn-float'))
+        .map(h => ({ k: pageOf(h.getBoundingClientRect().top - paperTop), level: h.tagName, text: h.dataset.num + '\u2003' + h.textContent.trim() }));
+    let lm = '', rm = '';
+    const marks = tops.map((t, k) => {
+        let first = null;
+        for (const h of heads.filter(h => h.k === k)) {
+            if (h.level === 'H2' && !(f.nomark || {}).section) { lm = h.text.toUpperCase(); rm = ''; }
+            if (h.level === 'H3' && !(f.nomark || {}).subsection) { if (first === null) first = h.text; rm = h.text; }
+        }
+        return { leftmark: lm, rightmark: first !== null ? first : rm };
+    });
+    // the marks a page starts with are those before it: \rightmark is the first on the page or the last before
+    let carried = '';
+    marks.forEach((m, k) => { const onPage = heads.some(h => h.k === k && h.level === 'H3'); if (!onPage) m.rightmark = carried; carried = heads.filter(h => h.k <= k && h.level === 'H3').map(h => h.text).pop() || carried; });
+    tops.forEach((top, k) => {
+        const n = k + 1;
+        const name = k === 0 && titled ? f.titlestyle : f.pagestyle;
+        const st = f.styles[name] || f.styles.plain;
+        const side = f.twoside && n % 2 === 0 ? 'E' : 'O';
+        for (const [where, y] of [['head', top - f.headsep * pt], ['foot', top + f.textheight * pt + f.footskip * pt]]) {
+            const slots = st[where] || {};
+            const texts = ['L', 'C', 'R'].map(p => slots[p + side] || '');
+            if (!texts.some(Boolean)) continue;
+            const row = document.createElement('div');
+            row.className = 'dn-run';
+            row.style.left = left.toFixed(1) + 'px';
+            row.style.width = (f.textwidth * pt).toFixed(1) + 'px';
+            let size = f.size;
+            texts.forEach((t, j) => {
+                const cell = document.createElement('div');
+                cell.className = 'dn-run-' + 'lcr'[j];
+                if (t) {
+                    const r = drawRun(t, n, total, marks[k]);
+                    cell.style.cssText = window.DNFormat.decls(f, Object.assign({ family: f.fonts.body }, r.style), shown);
+                    if (r.style.size) size = Math.max(r.style.size, j ? size : 0);
+                    cell.appendChild(r.el);
+                }
+                row.appendChild(cell);
+            });
+            // set on its baseline, as TeX does
+            row.style.top = (y - 0.78 * size * pt).toFixed(1) + 'px';
+            row.style.lineHeight = (size * pt).toFixed(1) + 'px';
+            furniture.appendChild(row);
+            const ruled = where === 'head' ? st.headrule : st.footrule;
+            if (ruled) {
+                const rule = document.createElement('div');
+                rule.className = 'dn-run-rule';
+                rule.style.cssText = 'left:' + left.toFixed(1) + 'px; width:' + (f.textwidth * pt).toFixed(1) + 'px; top:' +
+                    (where === 'head' ? y + 0.3 * size * pt : y - size * pt - 2 * pt).toFixed(1) + 'px; border-top-width:' + Math.max(0.5, ruled * pt).toFixed(2) + 'px';
+                furniture.appendChild(rule);
+            }
+        }
+    });
 }
 
 // --- the document's font: \setmainfont (fontspec), shown on the page -------------------------------------------------
@@ -900,6 +1375,35 @@ function pointAt(el, k) {
 }
 
 /** The point on the page of offset `at` of the source of block `el` (at its start or end when outside it). */
+/** The line a point of the page ({node, offset}) is on, as wide as its column: {left, top, right, bottom}, or null. */
+function lineRectAt(el, p) {
+    const r = document.createRange();
+    r.setStart(p.node, p.offset); r.collapse(true);
+    let rs = r.getClientRects();
+    if (!rs.length && p.node.nodeType === 3 && p.offset < p.node.length) { r.setEnd(p.node, p.offset + 1); rs = r.getClientRects(); }
+    if (!rs.length && p.node.nodeType === 1 && p.node.childNodes[p.offset]) { r.selectNode(p.node.childNodes[p.offset]); rs = r.getClientRects(); }
+    if (!rs.length) return null;
+    const at = rs[0];
+    // the column it is in: the page's (two columns in a format that has them), else the block's own width
+    const er = el.getBoundingClientRect();
+    let left = er.left, right = er.right;
+    if (format && format.columns > 1) {
+        const pt = parseFloat(page.style.getPropertyValue('--pt')) || 1, pr = page.getBoundingClientRect();
+        const x0 = pr.left + format.left * pt, cw = format.colwidth * pt, step = cw + format.columnsep * pt;
+        const k = Math.max(0, Math.min(format.columns - 1, Math.floor((at.left - x0) / step)));
+        left = x0 + k * step; right = left + cw;
+    }
+    // the line's height: the text on it in that column
+    const all = document.createRange();
+    all.selectNodeContents(el);
+    let top = at.top, bottom = at.bottom;
+    for (const x of all.getClientRects()) {
+        if (x.height <= 0 || x.right < left || x.left > right) continue;
+        if ((x.top + x.bottom) / 2 > at.top && (x.top + x.bottom) / 2 < at.bottom) { top = Math.min(top, x.top); bottom = Math.max(bottom, x.bottom); }
+    }
+    return { left: left - 2, right: right + 2, top: top - 1, bottom: bottom + 1 };
+}
+
 function pagePointOf(el, at, end) {
     const from = +el.dataset.from, to = +el.dataset.to, src = blockSource(el);
     if (src === null || at <= from && !end || at >= to && end) return end ? { node: el, offset: el.childNodes.length } : { node: el, offset: 0 };

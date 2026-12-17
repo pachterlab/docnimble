@@ -9,7 +9,7 @@ import WebKit
 /// The .tex files are the document. The two panes stay in step as you type: an edit in the source draws the page
 /// again a moment later; an edit on the page goes back into the source as LaTeX (latex.js rewrites only the
 /// paragraphs edited there). ⌘S writes the edited files. A change on disk (an agent in the terminal) shows in both.
-final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation, NSSplitViewDelegate {
+final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation, NSSplitViewDelegate, NSToolbarDelegate {
     private(set) var window: NSWindow!
     private let sidebar = Sidebar()
     private let source = SourceEditor()
@@ -171,6 +171,9 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         NotificationCenter.default.addObserver(forName: Highlighter.sizeChanged, object: nil, queue: .main) { [weak self] _ in self?.updateZoomLabels() }
         sourceHeader.items.addArrangedSubview(barButton("arrow.right.circle", "Show this place on the page (⌘J)", self, #selector(revealInPage(_:))))
         sourceHeader.items.addArrangedSubview(barButton("doc.viewfinder", "Show this place in the PDF (⌥⌘J)", self, #selector(revealInPDF(_:))))
+        // each pane can be put away, the other then having the room (the toolbar's buttons and the View menu bring it back)
+        sourceHeader.items.addArrangedSubview(barButton("xmark", "Hide the source (⌃⌘1)", self, #selector(toggleSourcePane(_:))))
+        pageHeader.items.addArrangedSubview(barButton("xmark", "Hide the page (⌃⌘2)", self, #selector(togglePagePane(_:))))
 
         let side = column(PaneHeader("Document"), sidebar)
         let left = column(sourceHeader, source)
@@ -201,8 +204,17 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         outer.setHoldingPriority(.defaultLow - 1, forSubviewAt: 0)
         outer.setHoldingPriority(.defaultLow + 1, forSubviewAt: 1)
         bottom.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
-        left.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
-        right.widthAnchor.constraint(greaterThanOrEqualToConstant: 380).isActive = true
+        leftMin = left.widthAnchor.constraint(greaterThanOrEqualToConstant: 260)
+        rightMin = right.widthAnchor.constraint(greaterThanOrEqualToConstant: 380)
+        leftMin.isActive = true; rightMin.isActive = true
+        leftColumn = left; rightColumn = right
+        // the toolbar: each pane's zoom, and buttons to show or hide it
+        let bar = NSToolbar(identifier: "DocnimbleToolbar")
+        bar.delegate = self
+        bar.displayMode = .iconOnly
+        bar.allowsUserCustomization = false
+        w.toolbar = bar
+        w.toolbarStyle = .unified
         w.contentView = outer
         w.setFrameAutosaveName("DocnimbleWindow")
         if !w.setFrameUsingName("DocnimbleWindow") { w.center() }
@@ -313,7 +325,8 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         if bottom.frame.height >= 60 { d.set(bottom.frame.height / outer.bounds.height, forKey: "layout.terminal") }
         let side = panes.arrangedSubviews[0].frame.width, src = panes.arrangedSubviews[1].frame.width
         d.set(side, forKey: "layout.sidebar")
-        if panes.bounds.width - side > 100 { d.set(src / (panes.bounds.width - side), forKey: "layout.source") }
+        // (not while one of the source and the page is put away)
+        if panes.bounds.width - side > 100, !leftColumn.isHidden, !rightColumn.isHidden { d.set(src / (panes.bounds.width - side), forKey: "layout.source") }
     }
 
     /// Who the user is in tracked changes and comments: an id (their initials), name and colour.
@@ -1176,15 +1189,17 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         get { let v = UserDefaults.standard.double(forKey: "zoom.page"); return v >= 0.25 && v <= 4 ? v : 1 }
         set { UserDefaults.standard.set(newValue, forKey: "zoom.page") }
     }
-    private let pageZoomLabel = NSButton(title: "100%", target: nil, action: nil)
-    private let sourceZoomLabel = NSButton(title: "100%", target: nil, action: nil)
+    // the zoom's percentage, in each place the zoom buttons are (the pane's header, the window's toolbar)
+    private var pageZoomLabels: [NSButton] = []
+    private var sourceZoomLabels: [NSButton] = []
 
     /// Zoom out, the size (click: back to 100%), zoom in.
     private func zoomControls(page: Bool) -> [NSView] {
         let what = page ? "the page" : "the source"
         let out = barButton("minus.magnifyingglass", "Zoom out \(what)", self, page ? #selector(pageZoomOut(_:)) : #selector(sourceZoomOut(_:)))
         let into = barButton("plus.magnifyingglass", "Zoom in \(what)", self, page ? #selector(pageZoomIn(_:)) : #selector(sourceZoomIn(_:)))
-        let label = page ? pageZoomLabel : sourceZoomLabel
+        let label = NSButton(title: "100%", target: nil, action: nil)
+        if page { pageZoomLabels.append(label) } else { sourceZoomLabels.append(label) }
         label.isBordered = false
         label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         label.contentTintColor = Theme.ink(0.6)
@@ -1196,8 +1211,8 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
     }
 
     private func updateZoomLabels() {
-        pageZoomLabel.title = "\(Int((Self.pageZoom * 100).rounded()))%"
-        sourceZoomLabel.title = "\(Int((Highlighter.size / Highlighter.defaultSize * 100).rounded()))%"
+        for l in pageZoomLabels { l.title = "\(Int((Self.pageZoom * 100).rounded()))%" }
+        for l in sourceZoomLabels { l.title = "\(Int((Highlighter.size / Highlighter.defaultSize * 100).rounded()))%" }
     }
 
     private func zoomPage(_ step: Int) {
@@ -1279,6 +1294,69 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
         if collapsed { terminal.focus() }
     }
 
+    // MARK: The source and the page, shown or put away
+
+    private var leftColumn: NSView!, rightColumn: NSView!
+    private var leftMin: NSLayoutConstraint!, rightMin: NSLayoutConstraint!
+    private let sourceToggle = NSButton(), pageToggle = NSButton()
+
+    @objc func toggleSourcePane(_ sender: Any?) { showPane(source: true, leftColumn.isHidden) }
+    @objc func togglePagePane(_ sender: Any?) { showPane(source: false, rightColumn.isHidden) }
+
+    /// Show or hide the source (or the page). One of them is always shown: hiding the last shows the other.
+    private func showPane(source isSource: Bool, _ shown: Bool) {
+        let col: NSView = isSource ? leftColumn : rightColumn, other: NSView = isSource ? rightColumn : leftColumn
+        if !shown && other.isHidden { showPane(source: !isSource, true) }
+        (isSource ? leftMin : rightMin).isActive = shown
+        col.isHidden = !shown
+        panes.adjustSubviews()
+        if shown && !other.isHidden {
+            // the share they had
+            let side = panes.arrangedSubviews[0].frame.width
+            panes.setPosition(side + (panes.bounds.width - side) * Self.layout.source, ofDividerAt: 1)
+        }
+        if shown && !isSource { page.focus() }
+        updatePaneToggles()
+    }
+
+    private func updatePaneToggles() {
+        for (b, hidden, name, symbol) in [(sourceToggle, leftColumn.isHidden, "source", "sidebar.left"), (pageToggle, rightColumn.isHidden, "page", "sidebar.right")] {
+            b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
+            b.contentTintColor = hidden ? Theme.ink(0.35) : Theme.accent
+            b.toolTip = (hidden ? "Show the " : "Hide the ") + name + (name == "source" ? " (⌃⌘1)" : " (⌃⌘2)")
+        }
+    }
+
+    // MARK: The toolbar
+
+    private static let sourceBarItem = NSToolbarItem.Identifier("source"), pageBarItem = NSToolbarItem.Identifier("page")
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [Self.sourceBarItem, .flexibleSpace, Self.pageBarItem] }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(toolbar) }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let isSource = id == Self.sourceBarItem
+        guard isSource || id == Self.pageBarItem else { return nil }
+        let toggle = isSource ? sourceToggle : pageToggle
+        toggle.isBordered = false
+        toggle.target = self
+        toggle.action = isSource ? #selector(toggleSourcePane(_:)) : #selector(togglePagePane(_:))
+        toggle.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+        let label = NSTextField(labelWithString: isSource ? "Source" : "Page")
+        label.font = Theme.font(11, .medium); label.textColor = .secondaryLabelColor
+        let zoom = zoomControls(page: !isSource)
+        for case let b as NSButton in zoom where b.image != nil { b.symbolConfiguration = .init(pointSize: 13, weight: .regular) }
+        let views: [NSView] = isSource ? [toggle, label] + zoom : [label] + zoom + [toggle]
+        let stack = NSStackView(views: views)
+        stack.spacing = 8; stack.alignment = .centerY
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.view = stack
+        item.label = isSource ? "Source" : "Page"
+        updateZoomLabels()
+        updatePaneToggles()
+        return item
+    }
+
     @objc func toggleSidebar(_ sender: Any?) {
         let side = panes.arrangedSubviews[0]
         panes.setPosition(side.frame.width < 20 ? 190 : 0, ofDividerAt: 0)
@@ -1314,6 +1392,8 @@ final class DocumentController: NSObject, NSWindowDelegate, NSMenuItemValidation
              #selector(nameVersion(_:)), #selector(showVersionHistory(_:)), #selector(exportWord(_:)), #selector(importWord(_:)),
              #selector(exportArxiv(_:)), #selector(switchTemplate(_:)), #selector(askAgent(_:)), #selector(insert(_:)), #selector(format(_:)):
             return project != nil
+        case #selector(toggleSourcePane(_:)): item.title = leftColumn.isHidden ? "Show Source" : "Hide Source"; return true
+        case #selector(togglePagePane(_:)): item.title = rightColumn.isHidden ? "Show Page Pane" : "Hide Page Pane"; return true
         case #selector(undoEdit(_:)): return pageHasFocus || window.firstResponder?.undoManager?.canUndo == true
         case #selector(redoEdit(_:)): return pageHasFocus || window.firstResponder?.undoManager?.canRedo == true
         default: return true
